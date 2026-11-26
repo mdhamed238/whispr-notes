@@ -19,11 +19,11 @@ import { ActionSheetProvider } from '@/components/ui/ActionSheet';
 import { ToastProvider } from '@/components/ui/Toast';
 import Colors from '@/constants/Colors';
 import { applyLanguagePreference, syncLayoutDirection } from '@/i18n';
-import * as enhanceQueue from '@/services/ai/enhanceQueue';
 import { excludeModelsFromBackup } from '@/services/ai/modelManager';
 import { prefetchSpeechModel } from '@/services/ai/modelPrefetch';
 import { withoutDownloadReports } from '@/services/ai/quietResourceFetcher';
 import '@/services/ai/summarizer';
+import { startBackgroundWork } from '@/services/background/start';
 import { initPurchases } from '@/services/billing/purchases';
 import { sweepOrphanFiles } from '@/services/db/notesRepo';
 import { clearExports } from '@/services/export/exporter';
@@ -48,8 +48,9 @@ SplashScreen.preventAutoHideAsync();
 /** Work the first screen doesn't depend on; runs once it has been drawn. */
 function runAfterLaunch(): void {
   InteractionManager.runAfterInteractions(() => {
-    // Resume AI work a previous session left unfinished.
-    void enhanceQueue.start();
+    // Resume AI work a previous session left unfinished, and keep the app
+    // alive while it runs (services/background).
+    startBackgroundWork();
     // Export files are only needed until shared; don't let them pile up.
     clearExports();
     // Files a killed app left behind (e.g. during a delete's undo window).

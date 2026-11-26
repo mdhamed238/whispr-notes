@@ -53,6 +53,11 @@ export function getSummaryState(noteId: string): SummaryState {
   return states.get(noteId) ?? IDLE;
 }
 
+/** Notes with a summary, title or answer being written (or waiting on the model) right now. */
+export function activeSummaryNotes(): string[] {
+  return [...states.keys()];
+}
+
 export function subscribeSummaryState(listener: (noteId: string, state: SummaryState) => void): () => void {
   listeners.add(listener);
   return () => {
