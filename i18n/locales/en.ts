@@ -102,6 +102,12 @@ const en = {
   'record.discard': 'Discard recording',
   'note.untitledDated': 'Note — {{date}}',
 
+  // Background work (notifications)
+  'background.recording': 'Recording…',
+  'background.noteReady': 'Your note is ready',
+  'background.channelProcessing': 'Transcription and summaries',
+  'background.channelReady': 'Finished notes',
+
   // Relative times
   'time.justNow': 'just now',
   'time.minutesAgo': '{{count}}m ago',

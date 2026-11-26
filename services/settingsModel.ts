@@ -36,13 +36,19 @@ export interface Settings {
   devProOverride: boolean;
   /** Engines that failed to load on this device; skipped on later runs. */
   failedEngines: string[];
+  /**
+   * The notification permission was asked for once (Android). The system
+   * can't tell "never asked" from "don't ask again", so the app remembers.
+   */
+  notificationsAsked: boolean;
 }
 
 /**
  * Settings after "Delete all data": preferences go back to defaults, but the
  * purchase entitlement and the free-summary log (timestamps only, no
  * content) are kept so neither a paying user loses Pro nor the quota resets.
- * The interface language is about the app, not the data, so it stays too.
+ * The interface language is about the app, not the data, so it stays too,
+ * and so does the fact that the notification permission was already asked.
  */
 export function settingsAfterDataReset(current: Settings): Settings {
   return {
@@ -52,6 +58,7 @@ export function settingsAfterDataReset(current: Settings): Settings {
     proCache: current.proCache,
     summaryLog: current.summaryLog,
     devProOverride: current.devProOverride,
+    notificationsAsked: current.notificationsAsked,
   };
 }
 
@@ -69,6 +76,7 @@ export const DEFAULT_SETTINGS: Settings = {
   proCache: null,
   devProOverride: false,
   failedEngines: [],
+  notificationsAsked: false,
 };
 
 const isStringArray = (v: unknown): v is string[] =>
@@ -106,5 +114,6 @@ export function mergeSettings(stored: unknown): Settings {
     proCache,
     devProOverride: bool('devProOverride'),
     failedEngines: isStringArray(s.failedEngines) ? s.failedEngines : [],
+    notificationsAsked: bool('notificationsAsked'),
   };
 }

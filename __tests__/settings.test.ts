@@ -18,6 +18,14 @@ describe('mergeSettings', () => {
   });
 });
 
+test('notificationsAsked defaults to false, accepts a boolean and survives a data reset', () => {
+  const { settingsAfterDataReset } = require('../services/settingsModel');
+  expect(mergeSettings(undefined).notificationsAsked).toBe(false);
+  expect(mergeSettings({ notificationsAsked: true }).notificationsAsked).toBe(true);
+  expect(mergeSettings({ notificationsAsked: 'yes' }).notificationsAsked).toBe(false);
+  expect(settingsAfterDataReset({ ...DEFAULT_SETTINGS, notificationsAsked: true }).notificationsAsked).toBe(true);
+});
+
 describe('settingsAfterDataReset', () => {
   const { settingsAfterDataReset } = require('../services/settingsModel');
   test('keeps entitlement, quota log and onboarding, resets the rest', () => {
