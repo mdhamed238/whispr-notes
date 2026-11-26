@@ -19,6 +19,7 @@ import { formatDateTime, useI18n } from '@/i18n';
 import * as notesRepo from '@/services/db/notesRepo';
 import * as enhanceQueue from '@/services/ai/enhanceQueue';
 import { effectiveLanguage, livePreviewEngine } from '@/services/ai/language';
+import { hideRecordingNotice, onRecordingNoticeAction, showRecordingNotice } from '@/services/background/recordingNotice';
 import { MODEL_CATALOG, formatBytes } from '@/services/ai/modelCatalog';
 import { fallbackTitle } from '@/services/ai/prompts';
 import { RecordingControls, type RecordingPhase } from '@/services/recordingControls';
@@ -244,6 +245,18 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
   // always sees the current recording state.
   const interruptionHandlerRef = useRef<() => void>(() => {});
 
+  // The pause/resume button of the Android recording notification, which can
+  // be tapped while the app is off screen. Same handlers as the buttons here.
+  const noticeHandlersRef = useRef({ pause: () => {}, resume: () => {} });
+  useEffect(
+    () =>
+      onRecordingNoticeAction({
+        pause: () => noticeHandlersRef.current.pause(),
+        resume: () => noticeHandlersRef.current.resume(),
+      }),
+    []
+  );
+
   const transcriptScrollRef = useRef<ScrollView>(null);
   const stickToBottomRef = useRef(true);
 
@@ -266,6 +279,7 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
         // Nothing was streaming (the preview model isn't loaded in this language).
       }
       void recorder.stop().catch((error) => console.warn('Recorder cleanup failed:', error));
+      hideRecordingNotice();
       const uri = capturedUriRef.current;
       // A save still in flight owns this file until its database write settles.
       if (uri && !savingRef.current) void FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
@@ -529,6 +543,8 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
           await recorder.stop();
           return false;
         }
+        // Android: this is what keeps the microphone open off screen.
+        showRecordingNotice(false);
 
         showTranscript({ committed: '', nonCommitted: '' });
         setPreviewTooSlow(isLiveWhisperTooSlow());
@@ -571,6 +587,7 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
           if (recorder.isRecording()) throw error;
           console.warn('Recorder already stopped:', error);
         }
+        hideRecordingNotice();
         audioLevel.value = 0;
         if (streamingSessionRef.current) {
           try {
@@ -628,6 +645,7 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
       toast.show({ message: t('record.pauseFailed'), tone: 'error' });
       return;
     }
+    showRecordingNotice(true);
     audioLevel.value = 0;
     void haptic('light');
     // Finish the preview for what was said so far; after that nothing runs
@@ -654,6 +672,7 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
         if (recorder.isPaused()) throw new Error('The recorder did not resume');
       });
       if (!resumed) return;
+      showRecordingNotice(false);
       if (streamingSessionRef.current) startStream();
     } catch (error) {
       console.error('Failed to resume recording:', error);
@@ -662,6 +681,8 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
       resumingRef.current = false;
     }
   };
+
+  noticeHandlersRef.current = { pause: handlePause, resume: () => void handleResume() };
 
   limitHandlerRef.current = () => {
     if (limitReachedRef.current || controls.phase !== 'recording') return;

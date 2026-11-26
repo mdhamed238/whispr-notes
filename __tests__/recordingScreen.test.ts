@@ -53,6 +53,18 @@ jest.mock('../services/ai/enhanceQueue', () => ({
   setRecordingActive: () => {}, enqueue: async () => {},
 }));
 jest.mock('expo-file-system/legacy', () => ({ deleteAsync: async () => {} }));
+// The Android recording notification (and the foreground service behind it).
+const mockShowNotice = jest.fn((_paused: boolean) => {});
+const mockHideNotice = jest.fn();
+let mockNoticeHandlers: { pause(): void; resume(): void } | null = null;
+jest.mock('../services/background/recordingNotice', () => ({
+  showRecordingNotice: (paused: boolean) => mockShowNotice(paused),
+  hideRecordingNotice: () => mockHideNotice(),
+  onRecordingNoticeAction: (handlers: { pause(): void; resume(): void }) => {
+    mockNoticeHandlers = handlers;
+    return () => { mockNoticeHandlers = null; };
+  },
+}));
 // The multilingual preview model is native (whisper.cpp); its windowing is real (services/livePreview).
 jest.mock('../services/liveWhisper', () => ({
   isLiveWhisperAvailable: () => true,
@@ -170,6 +182,8 @@ beforeEach(async () => {
   mockSlowTakes = 0;
   mockModelState = { isReady: true, downloadProgress: 1, error: null };
   mockModelLoads = 0;
+  mockShowNotice.mockClear();
+  mockHideNotice.mockClear();
   mockStart.mockReset().mockResolvedValue({ status: 'success' });
   mockNativeStop.mockReset().mockImplementationOnce(() => mockStop.promise).mockResolvedValue({ status: 'success' });
   await act(async () => { screen = create(React.createElement(RecordScreen)); });
@@ -352,6 +366,73 @@ describe('pause and resume', () => {
     await finishStream(null);
     await act(async () => { button('Save').props.onPress(); });
     expect(mockSavedNotes[0].duration).toBeCloseTo(0.1, 5);
+  });
+});
+
+describe('recording in the background', () => {
+  test('starting shows the notice, pausing and resuming update it, stopping hides it', async () => {
+    expect(mockShowNotice).not.toHaveBeenCalled();
+    await startRecording();
+    expect(mockShowNotice.mock.calls).toEqual([[false]]);
+
+    await act(async () => { button('Pause').props.onPress(); });
+    expect(mockShowNotice.mock.calls).toEqual([[false], [true]]);
+
+    await finishStream(null);
+    // The resumed take gets a stream of its own.
+    mockFinalUpdate = deferred();
+    mockStreamEnd = deferred();
+    await act(async () => { button('Resume').props.onPress(); });
+    expect(mockShowNotice.mock.calls).toEqual([[false], [true], [false]]);
+    expect(mockHideNotice).not.toHaveBeenCalled();
+    expect(recordButton().props.accessibilityLabel).toBe('Stop recording');
+
+    await act(async () => {
+      recordButton().props.onPress();
+      mockStop.resolve({ status: 'success' });
+    });
+    expect(mockHideNotice).toHaveBeenCalledTimes(1);
+  });
+
+  test('the pause and resume buttons of the notification act like the ones on screen', async () => {
+    await startRecording();
+    await act(async () => { mockNoticeHandlers?.pause(); });
+    expect(mockPause).toHaveBeenCalledTimes(1);
+    expect(button('Resume')).toBeDefined();
+    expect(mockShowNotice).toHaveBeenLastCalledWith(true);
+
+    await finishStream(null);
+    mockFinalUpdate = deferred();
+    mockStreamEnd = deferred();
+    await act(async () => { mockNoticeHandlers?.resume(); });
+    expect(mockResume).toHaveBeenCalledTimes(1);
+    expect(button('Pause')).toBeDefined();
+    expect(mockShowNotice).toHaveBeenLastCalledWith(false);
+  });
+
+  test('a take that fails to start shows no notice', async () => {
+    mockStart.mockReset().mockResolvedValue({ status: 'error', message: 'busy' });
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await act(async () => { recordButton().props.onPress(); });
+    error.mockRestore();
+    expect(recordButton().props.accessibilityLabel).toBe('Start recording');
+    expect(mockShowNotice).not.toHaveBeenCalled();
+  });
+
+  test('a microphone that will not pause leaves the notice saying it is recording', async () => {
+    await startRecording();
+    mockPause.mockImplementationOnce(() => {});
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await act(async () => { button('Pause').props.onPress(); });
+    error.mockRestore();
+    expect(mockShowNotice.mock.calls).toEqual([[false]]);
+  });
+
+  test('leaving the screen mid-take takes the notice down', async () => {
+    await startRecording();
+    await act(async () => { screen.unmount(); });
+    expect(mockHideNotice).toHaveBeenCalled();
+    await act(async () => { screen = create(React.createElement(RecordScreen)); });
   });
 });
 
