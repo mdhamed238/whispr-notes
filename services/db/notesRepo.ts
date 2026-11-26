@@ -257,12 +257,14 @@ export async function deleteNote(id: string): Promise<Note | null> {
   if (!note) return null;
   const db = await getDb();
   const recording = purgeKey(note.audioUri);
-  // In one transaction: a recording with no note and no mark is taken for a
-  // take that was never saved, and recovered at the next launch.
-  await db.withExclusiveTransactionAsync(async (txn) => {
-    if (recording) await txn.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', recording, new Date().toISOString());
-    await txn.runAsync('DELETE FROM notes WHERE id = ?', id);
-  });
+  // The mark first: a recording with no note and no mark would be taken for
+  // a take that was never saved, and recovered at the next launch. (A mark
+  // whose note is still there, should the app die between the two writes, is
+  // harmless: a recording a note refers to is never touched.) Both writes
+  // use the shared connection; a transaction of its own would lock out
+  // whatever else is writing at that moment.
+  if (recording) await db.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', recording, new Date().toISOString());
+  await db.runAsync('DELETE FROM notes WHERE id = ?', id);
   emit(id);
   return note;
 }
@@ -278,9 +280,13 @@ export async function restoreNote(note: Note): Promise<void> {
 /**
  * The `meta` key that marks a recording as left behind by a deleted note
  * (see orphans.ts). Set when the note is deleted; cleared when the delete is
- * undone, when the file is purged, or at launch once the file is gone.
+ * undone, or at launch once the file is seen to be gone. Never sooner: a
+ * mark dropped while its file is still on disk lets a deleted recording come
+ * back as a recovered one.
  */
 const PURGE_PREFIX = 'purge:';
+/** Set by "Delete all data": no recording made before this moment (ms) may be kept. */
+const PURGED_BEFORE_KEY = 'purged-before';
 function purgeKey(audioUri: string | null): string | null {
   const name = audioUri?.split('/').pop();
   return name ? `${PURGE_PREFIX}${name}` : null;
@@ -309,9 +315,7 @@ export function purgeNoteFiles(note: Pick<Note, 'id' | 'audioUri'>): void {
     } catch (error) {
       console.warn('Failed to delete audio file:', error);
     }
-    // The file is gone, so is the need for its mark. (If this write is lost,
-    // the next launch forgets a mark whose file no longer exists.)
-    void forgetPurging([purgeKey(note.audioUri)]).catch(() => undefined);
+    // Its mark stays until the next launch has seen that the file is gone.
   }
 }
 
@@ -345,7 +349,13 @@ export async function deleteAllData(): Promise<void> {
   // On the main connection (not withExclusiveTransactionAsync, which opens
   // another one where this pragma wouldn't apply).
   await db.execAsync('PRAGMA secure_delete = ON;');
-  await db.execAsync(`BEGIN IMMEDIATE; DELETE FROM notes; DELETE FROM jobs; DELETE FROM meta WHERE key LIKE '${PURGE_PREFIX}%'; COMMIT;`);
+  // With the rows goes a mark that everything recorded so far is erased: if
+  // the app dies before the files below are gone, the next launch removes
+  // them instead of recovering them as unsaved takes.
+  await db.execAsync(
+    `BEGIN IMMEDIATE; DELETE FROM notes; DELETE FROM jobs; ` +
+      `INSERT OR REPLACE INTO meta (key, value) VALUES ('${PURGED_BEFORE_KEY}', '${Date.now()}'); COMMIT;`
+  );
   // FTS5 keeps old index segments after DELETE; rebuild drops them.
   await db.execAsync("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');");
   // VACUUM rewrites the file without freed pages; the checkpoint after it
@@ -363,6 +373,11 @@ export async function deleteAllData(): Promise<void> {
       console.warn(`Failed to delete ${dir.uri}:`, error);
     }
   }
+  // The recordings are gone: neither mark is needed any more. Otherwise
+  // they stay for the next launch to finish the job.
+  if (!new Directory(Paths.document, 'audio').exists) {
+    await db.runAsync(`DELETE FROM meta WHERE key = ? OR key LIKE '${PURGE_PREFIX}%'`, PURGED_BEFORE_KEY).catch(() => undefined);
+  }
   emit(null);
 }
 
@@ -374,20 +389,28 @@ export { getDb };
  * recording, or between Stop and Save) come back as notes; what deleted
  * notes left behind is removed, with the timelines and waveform caches of
  * notes that no longer exist. Recordings started after `launchedAt` are
- * never touched. Returns the ids of the recovered notes, for the caller to
- * queue their transcription.
+ * never touched. `queue` is called for each recovered note as soon as it
+ * exists, to queue its transcription. Returns the recovered notes' ids.
  */
-export async function recoverUnsavedRecordings(launchedAt: number, titleFor: (recordedAt: Date) => string): Promise<string[]> {
+export async function recoverUnsavedRecordings(
+  launchedAt: number,
+  titleFor: (recordedAt: Date) => string,
+  queue: (noteId: string) => Promise<void>
+): Promise<string[]> {
   await ready();
   const db = await getDb();
   const audioDir = new Directory(Paths.document, 'audio');
   const timelineDir = new Directory(Paths.document, 'timelines');
   const files = (dir: Directory) => (dir.exists ? dir.list().filter((entry): entry is File => entry instanceof File) : []);
-  const remove = (dir: Directory, name: string) => {
+  /** True when the file is gone. */
+  const remove = (dir: Directory, name: string): boolean => {
     try {
-      new File(dir, name).delete();
+      const file = new File(dir, name);
+      if (file.exists) file.delete();
+      return !file.exists;
     } catch (error) {
       console.warn(`Failed to delete the orphaned file ${name}:`, error);
+      return false;
     }
   };
 
@@ -401,14 +424,21 @@ export async function recoverUnsavedRecordings(launchedAt: number, titleFor: (re
           row.key.slice(PURGE_PREFIX.length)
         ),
       forgetPurging: (names) => forgetPurging(names.map((name) => `${PURGE_PREFIX}${name}`)),
+      purgedBefore: async () => {
+        const row = await db.getFirstAsync<{ value: string }>('SELECT value FROM meta WHERE key = ?', PURGED_BEFORE_KEY);
+        const at = Number(row?.value);
+        return row && Number.isFinite(at) ? at : null;
+      },
+      forgetPurgedBefore: () => forgetPurging([PURGED_BEFORE_KEY]),
       removeAudio: (name) => remove(audioDir, name),
-      removeTimeline: (name) => remove(timelineDir, name),
+      removeTimeline: (name) => void remove(timelineDir, name),
       repair: (name) => {
         const file = new File(audioDir, name);
         const repaired = repairWavHeader(file.uri, RECORDING_SAMPLE_RATE);
         return repaired ? { uri: file.uri, durationSeconds: repaired.durationSeconds } : null;
       },
       createNote,
+      queue,
     },
     launchedAt,
     titleFor

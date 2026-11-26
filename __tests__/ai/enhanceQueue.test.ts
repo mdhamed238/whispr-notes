@@ -24,6 +24,9 @@ let mockTranscribe: Transcribe;
 /** Throw from here to make an engine fail to load. */
 let mockLoad: (id: string) => void = () => {};
 let mockOnUpdateNote: (id: string, patch: Partial<Note>) => void = () => {};
+let mockOnGetNote: (id: string) => void = () => {};
+/** Called before each write to the job table, as another writer getting in first would be. */
+let mockBeforeJobWrite: (sql: string, args: (string | number)[]) => void = () => {};
 const mockSummarize = jest.fn(async (_noteId: string) => {});
 /** Everything that happened, in order, for tests about ordering. */
 let mockLog: string[] = [];
@@ -78,6 +81,7 @@ jest.mock('../../services/ai/engines/whisperRnEngine', () => ({
 }));
 jest.mock('../../services/db/notesRepo', () => ({
   getNote: async (id: string) => {
+    mockOnGetNote(id);
     const note = mockNotes.get(id);
     return note ? { ...note } : null;
   },
@@ -101,10 +105,22 @@ jest.mock('../../services/db/database', () => ({
         .map((n) => ({ id: n.id }));
     },
     runAsync: async (sql: string, ...args: (string | number)[]) => {
+      mockBeforeJobWrite(sql, args);
+      const before = mockJobs.length;
       if (sql.startsWith('INSERT OR REPLACE INTO jobs')) {
         const [note_id, kind, state, attempts, created_at] = args as [string, string, string, number, string];
         mockJobs = mockJobs.filter((row) => !(row.note_id === note_id && row.kind === kind));
         mockJobs.push({ note_id, kind, state, attempts, created_at });
+        return { changes: 1 };
+      }
+      if (sql.startsWith('UPDATE jobs SET state = ?, attempts = ? WHERE note_id = ? AND kind = ? AND created_at = ?')) {
+        const [state, attempts, note_id, kind, created_at] = args as [string, number, string, string, string];
+        const own = mockJobs.find((row) => row.note_id === note_id && row.kind === kind && row.created_at === created_at);
+        if (own) Object.assign(own, { state, attempts });
+        return { changes: own ? 1 : 0 };
+      }
+      if (sql.startsWith('DELETE FROM jobs WHERE note_id = ? AND kind = ? AND created_at = ?')) {
+        mockJobs = mockJobs.filter((row) => !(row.note_id === args[0] && row.kind === args[1] && row.created_at === args[2]));
       } else if (sql.startsWith('DELETE FROM jobs WHERE note_id = ? AND kind = ?')) {
         mockJobs = mockJobs.filter((row) => !(row.note_id === args[0] && row.kind === args[1]));
       } else if (sql.startsWith('DELETE FROM jobs WHERE note_id = ?')) {
@@ -112,6 +128,7 @@ jest.mock('../../services/db/database', () => ({
       } else {
         throw new Error(`Unexpected SQL: ${sql}`);
       }
+      return { changes: before - mockJobs.length };
     },
   }),
 }));
@@ -180,6 +197,8 @@ beforeEach(() => {
   mockTranscribe = async () => RESULT;
   mockLoad = () => {};
   mockOnUpdateNote = () => {};
+  mockOnGetNote = () => {};
+  mockBeforeJobWrite = () => {};
   mockSummarize.mockReset().mockResolvedValue(undefined);
   mockLog = [];
   mockTick = 0;
@@ -249,6 +268,107 @@ describe('a run only touches its own job', () => {
     expect(transcriptions()).toBe(1);
     expect(note()).toMatchObject({ transcription: 'live preview', enhancement: 'none' });
     expect(mockJobs).toEqual([]);
+  });
+});
+
+describe('a request that lands in the very instant the old run is being cleared away', () => {
+  /** Another writer replacing the job, as `enqueue` does, just before the write `when` describes. */
+  const askAgainJustBefore = (when: (sql: string, args: (string | number)[]) => boolean) => {
+    let done = false;
+    mockBeforeJobWrite = (sql, args) => {
+      if (done || !when(sql, args)) return;
+      done = true;
+      mockJobs = mockJobs.filter((row) => !(row.note_id === '1' && row.kind === 'enhance'));
+      mockJobs.push({ note_id: '1', kind: 'enhance', state: 'pending', attempts: 0, created_at: '2999-01-01T00:00:00.000Z' });
+    };
+  };
+
+  test('is not removed with it', async () => {
+    const { queue } = loadQueue();
+    askAgainJustBefore((sql, args) => sql.startsWith('DELETE FROM jobs WHERE note_id = ? AND kind = ?') && args[1] === 'enhance');
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(mockJobs).toEqual([]);
+  });
+
+  test('is not marked failed with it', async () => {
+    const { queue } = loadQueue();
+    mockTranscribe = async () => {
+      mockTranscribe = async () => RESULT;
+      throw new Error('boom');
+    };
+    askAgainJustBefore((_sql, args) => args.includes('failed'));
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note().enhancement).toBe('done');
+    expect(mockJobs).toEqual([]);
+  });
+});
+
+test('a transcription cancelled just as it finishes writes nothing and queues no summary', async () => {
+  const { queue } = loadQueue();
+  let finished = false;
+  mockTranscribe = async () => {
+    finished = true;
+    return RESULT;
+  };
+  // The engine has returned; the user cancels while the result is being stored.
+  mockOnGetNote = () => {
+    if (finished) {
+      finished = false;
+      void queue.cancel('1', 'enhance');
+    }
+  };
+  await queue.enqueue('1', 'enhance');
+  await flush();
+  expect(note()).toMatchObject({ transcription: 'live preview', enhancement: 'none' });
+  expect(mockSummarize).not.toHaveBeenCalled();
+  expect(mockJobs).toEqual([]);
+});
+
+describe('at launch', () => {
+  const leftRunning = () => {
+    mockJobs = [{ note_id: '1', kind: 'enhance', state: 'running', attempts: 1, created_at: '2026-01-01T00:00:00.000Z' }];
+    note().enhancement = 'running';
+  };
+
+  test('a job a crashed app left running is run again, cautiously', async () => {
+    leftRunning();
+    const { queue } = loadQueue();
+    await queue.start();
+    await flush();
+    expect(note()).toMatchObject({ transcription: 'Final text', enhancement: 'done' });
+    expect(mockEngines[0].transcribeFile.mock.calls[0][1]).toMatchObject({ safeMode: true });
+    expect(mockJobs).toEqual([]);
+  });
+
+  test('a job the system stopped in the background is run again as a normal attempt', async () => {
+    leftRunning();
+    const { queue } = loadQueue();
+    await queue.start({ diedInBackground: true });
+    await flush();
+    expect(note().enhancement).toBe('done');
+    expect(mockEngines[0].transcribeFile.mock.calls[0][1]).toMatchObject({ safeMode: false });
+  });
+
+  test('a job that took the app down three times is given up on, visibly', async () => {
+    leftRunning();
+    mockJobs[0].attempts = 3;
+    const { queue } = loadQueue();
+    await queue.start();
+    await flush();
+    expect(transcriptions()).toBe(0);
+    expect(note().enhancement).toBe('failed');
+  });
+
+  test('a note that claims work no job stands behind is put right', async () => {
+    note().enhancement = 'pending';
+    const { queue } = loadQueue();
+    await queue.start();
+    await flush();
+    expect(note().enhancement).toBe('none');
   });
 });
 

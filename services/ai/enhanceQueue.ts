@@ -139,15 +139,33 @@ function nextStamp(): string {
   return new Date(lastStamp).toISOString();
 }
 
-/**
- * Whether the row for this note and kind is still the one this run was
- * started for. It isn't once the job was cancelled (no row) or asked for
- * again (a newer row) while the run was in flight; what the run then finds
- * in the table belongs to someone else and must be left alone.
+/*
+ * When a run ends it may only touch the row it was started for. That row is
+ * gone once the job was cancelled, and replaced once it was asked for again
+ * while the run was in flight; whatever is in the table then belongs to
+ * someone else. So a run's last writes name its own stamp, in one statement:
+ * reading first and writing after would leave a gap for a new request to
+ * land in.
  */
-async function ownsRow(job: Job): Promise<boolean> {
-  const row = (await loadJobs()).find((j) => j.noteId === job.noteId && j.kind === job.kind);
-  return row?.createdAt === job.createdAt;
+
+/** Removes the job this run was started for, if it is still there. */
+async function removeOwn(job: Job): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM jobs WHERE note_id = ? AND kind = ? AND created_at = ?', job.noteId, job.kind, job.createdAt);
+}
+
+/** Records how this run's job ended. False when the row is no longer this run's, and nothing was written. */
+async function updateOwn(job: Job): Promise<boolean> {
+  const db = await getDb();
+  const result = await db.runAsync(
+    'UPDATE jobs SET state = ?, attempts = ? WHERE note_id = ? AND kind = ? AND created_at = ?',
+    job.state,
+    job.attempts,
+    job.noteId,
+    job.kind,
+    job.createdAt
+  );
+  return result.changes > 0;
 }
 
 /** The summary (or just the AI title) for a note whose transcript is settled. */
@@ -283,14 +301,8 @@ async function pump(): Promise<void> {
       }
 
       try {
-        if (!(await ownsRow(running))) {
-          // Cancelled or asked for again while it ran. Whatever row exists
-          // now is that newer request: it is neither removed nor failed here.
-          if (failed && !(failure instanceof AbortedError)) {
-            console.warn(`AI job ${job.kind} for ${job.noteId} failed after it was replaced:`, failure);
-          }
-        } else if (!failed || failure instanceof AbortedError || controller.signal.aborted) {
-          await removeJob(job.noteId, job.kind);
+        if (!failed || failure instanceof AbortedError || controller.signal.aborted) {
+          await removeOwn(running);
         } else if (defersFailure({ platform: Platform.OS, appActive })) {
           // Off screen on iOS: this says the app was in the background, not
           // that the job or the engine is bad. Nothing is counted or
@@ -299,8 +311,8 @@ async function pump(): Promise<void> {
           // cleared again and the loop carries straight on.
           deferred = true;
           console.warn(`AI job ${job.kind} for ${job.noteId} was interrupted in the background:`, failure);
-          await saveJob({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
-          if (job.kind === 'enhance') {
+          const own = await updateOwn({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
+          if (own && job.kind === 'enhance') {
             await notesRepo.updateNote(job.noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
           }
           await releaseEngine();
@@ -313,15 +325,16 @@ async function pump(): Promise<void> {
           console.warn(failure.message);
           sessionFailed.add(failure.engine);
           await saveEngineHealth(afterLoadFailure(engineHealth(), failure.engine));
-          await saveJob({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
+          await updateOwn({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
           await releaseEngine();
         } else {
           // Includes transient load failures (model still downloading while
           // offline): the note is marked failed and can be re-transcribed,
-          // without blacklisting the engine.
+          // without blacklisting the engine. Not when the job was asked for
+          // again meanwhile: that request is still to run.
           console.warn(`AI job ${job.kind} failed for ${job.noteId}:`, failure);
-          await saveJob({ ...running, state: 'failed' });
-          if (job.kind === 'enhance') {
+          const own = await updateOwn({ ...running, state: 'failed' });
+          if (own && job.kind === 'enhance') {
             await notesRepo.updateNote(job.noteId, { enhancement: 'failed', enhancementProgress: 0 }).catch(() => undefined);
           }
         }
@@ -455,7 +468,8 @@ async function runEnhance(noteId: string, signal: AbortSignal, job: Job): Promis
     });
 
     const stored = await notesRepo.getNote(noteId);
-    if (!stored) return;
+    // Deleted, or cancelled in the moment the engine finished: write nothing.
+    if (!stored || signal.aborted) return;
     // The user's edit wins outright; timings would describe replaced words.
     // Their text still gets its summary and title.
     const edited = stored.transcription !== transcriptAtStart;

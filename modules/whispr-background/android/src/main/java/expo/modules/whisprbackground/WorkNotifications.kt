@@ -53,7 +53,8 @@ internal object WorkNotifications {
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setContentIntent(contentIntent(context, content.url, PROCESSING_ID))
     val progress = content.progress
-    if (progress == null) {
+    // NaN would make roundToInt throw.
+    if (progress == null || progress.isNaN()) {
       builder.setProgress(0, 0, true)
     } else {
       // Rounded like the percent in the text beside it.

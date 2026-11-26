@@ -5,8 +5,23 @@ const wav = (name: string, seconds = 5) => ({ name, size: 44 + seconds * 32000 }
 const titleFor = (recordedAt: Date) => `Recovered ${recordedAt.getTime()}`;
 const LAUNCHED_AT = 1_000_000;
 
-function setup(o: { audio?: { name: string; size: number }[]; timelines?: string[]; notes?: { id: string; audioUri: string | null }[]; purging?: string[] }) {
-  const state = { purging: [...(o.purging ?? [])], removedAudio: [] as string[], removedTimelines: [] as string[], created: [] as Note[] };
+function setup(o: {
+  audio?: { name: string; size: number }[];
+  timelines?: string[];
+  notes?: { id: string; audioUri: string | null }[];
+  purging?: string[];
+  purgedBefore?: number;
+  /** Files the disk refuses to delete. */
+  stuck?: string[];
+}) {
+  const state = {
+    purging: [...(o.purging ?? [])],
+    purgedBefore: (o.purgedBefore ?? null) as number | null,
+    removedAudio: [] as string[],
+    removedTimelines: [] as string[],
+    created: [] as Note[],
+    log: [] as string[],
+  };
   const deps: RecoveryDeps = {
     listAudio: () => o.audio ?? [],
     listTimelines: () => o.timelines ?? [],
@@ -15,10 +30,22 @@ function setup(o: { audio?: { name: string; size: number }[]; timelines?: string
     forgetPurging: async (names) => {
       state.purging = state.purging.filter((name) => !names.includes(name));
     },
-    removeAudio: (name) => void state.removedAudio.push(name),
+    purgedBefore: async () => state.purgedBefore,
+    forgetPurgedBefore: async () => {
+      state.purgedBefore = null;
+    },
+    removeAudio: (name) => {
+      if (o.stuck?.includes(name)) return false;
+      state.removedAudio.push(name);
+      return true;
+    },
+    queue: async (noteId) => void state.log.push(`queue ${noteId}`),
     removeTimeline: (name) => void state.removedTimelines.push(name),
     repair: (name) => ({ uri: `file:///docs/audio/${name}`, durationSeconds: 5 }),
-    createNote: async (note) => void state.created.push(note),
+    createNote: async (note) => {
+      state.created.push(note);
+      state.log.push(`create ${note.id}`);
+    },
   };
   return { state, deps };
 }
@@ -53,6 +80,53 @@ test('a recording the user deleted is removed for good, and its mark with it', a
   expect(state.created).toEqual([]);
   expect(state.removedAudio).toEqual(['note-500000.wav']);
   expect(state.purging).toEqual([]);
+});
+
+test('a deleted recording that cannot be removed keeps its mark: it is removed next time, not recovered', async () => {
+  const { state, deps } = setup({ audio: [wav('note-500000.wav')], purging: ['note-500000.wav'], stuck: ['note-500000.wav'] });
+  expect(await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor)).toEqual([]);
+  expect(state.created).toEqual([]);
+  expect(state.purging).toEqual(['note-500000.wav']);
+});
+
+describe('"Delete all data" that was interrupted', () => {
+  test('is finished at the next launch: nothing that was erased comes back', async () => {
+    const { state, deps } = setup({ audio: [wav('note-100.wav'), wav('note-200.wav')], purgedBefore: 5000 });
+    expect(await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor)).toEqual([]);
+    expect(state.created).toEqual([]);
+    expect(state.removedAudio).toEqual(['note-100.wav', 'note-200.wav']);
+    expect(state.purgedBefore).toBeNull();
+  });
+
+  test('the erase is remembered for as long as one of those files is still on disk', async () => {
+    const { state, deps } = setup({ audio: [wav('note-100.wav'), wav('note-200.wav')], purgedBefore: 5000, stuck: ['note-200.wav'] });
+    await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor);
+    expect(state.created).toEqual([]);
+    expect(state.purgedBefore).toBe(5000);
+  });
+
+  test('a take recorded after the erase is recovered as usual', async () => {
+    const { state, deps } = setup({ audio: [wav('note-100.wav'), wav('note-600000.wav')], purgedBefore: 5000 });
+    const ids = await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor);
+    expect(ids).toHaveLength(1);
+    expect(state.created[0].audioUri).toBe('file:///docs/audio/note-600000.wav');
+    expect(state.removedAudio).toEqual(['note-100.wav']);
+  });
+});
+
+test('each recovered take is queued for transcription as soon as its note exists', async () => {
+  const { state, deps } = setup({ audio: [wav('note-500000.wav'), wav('note-600000.wav')] });
+  await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor);
+  expect(state.log).toEqual(['create rec_500000', 'queue rec_500000', 'create rec_600000', 'queue rec_600000']);
+});
+
+test('a take whose transcription cannot be queued is still recovered', async () => {
+  const { state, deps } = setup({ audio: [wav('note-500000.wav')] });
+  deps.queue = async () => {
+    throw new Error('queue down');
+  };
+  expect(await recoverUnsavedRecordings(deps, LAUNCHED_AT, titleFor)).toEqual(['rec_500000']);
+  expect(state.created).toHaveLength(1);
 });
 
 test('a mark for a recording that is already gone is forgotten', async () => {

@@ -7,8 +7,10 @@
  * background) is read first, because recording the current state overwrites
  * it and the queue needs it to tell a crash from a routine background kill.
  * The keeper listens before the queue starts, so it sees recovered jobs.
+ * Recordings the last session never saved are brought back last, once the
+ * queue has sorted out its own jobs, and queued like any other.
  */
-import { t } from '../../i18n';
+import { formatDateTime, t } from '../../i18n';
 import * as background from '../../modules/whispr-background';
 import * as enhanceQueue from '../ai/enhanceQueue';
 import { getEnhanceProgress, subscribeEnhanceProgress } from '../ai/progressStore';
@@ -18,6 +20,20 @@ import { createKeeper } from './keeper';
 import { isAppActive, readLastAppState, startLifecycle } from './lifecycle';
 import { ensureNotificationPermission } from './notificationPermission';
 import { summaryStamp } from './status';
+
+/**
+ * When this process started, near enough. A recording older than this with
+ * no note was left by an earlier session; anything newer may be a take in
+ * progress. Taken once, here: a later moment (when the search happens to
+ * run, or a second call) could be after a take had begun.
+ */
+const LAUNCHED_AT = Date.now();
+
+/** The title a recovered recording carries until its AI title is written. */
+const recoveredTitle = (recordedAt: Date) =>
+  t('note.recoveredDated', {
+    date: formatDateTime(recordedAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+  });
 
 let started: Promise<void> | null = null;
 
@@ -67,4 +83,8 @@ async function start(): Promise<void> {
     if (active) void keeper.appBecameActive();
   });
   await enhanceQueue.start({ diedInBackground: last === 'background' });
+
+  await notesRepo
+    .recoverUnsavedRecordings(LAUNCHED_AT, recoveredTitle, (noteId) => enhanceQueue.enqueue(noteId, 'enhance'))
+    .catch((error) => console.warn('Recovering unsaved recordings failed:', error));
 }

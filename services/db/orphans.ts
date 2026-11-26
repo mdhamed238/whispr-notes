@@ -8,7 +8,9 @@
  *    after Stop and before Save). It is the user's and is recovered;
  *  - the recording of a note the user deleted, left behind when the app was
  *    killed before the undo window ran out. `purging` names those, and they
- *    are removed. A deleted recording must never come back.
+ *    are removed. A deleted recording must never come back. Nor must any
+ *    recording made before a "Delete all data" (`purgedBefore`) that was
+ *    interrupted before its files were gone.
  */
 import { recoverablePcmBytes } from '../wavRecovery';
 
@@ -20,6 +22,8 @@ export function orphanedFiles(
     createdBefore: number;
     /** File names of recordings whose note was deleted. */
     purging: string[];
+    /** When everything was last erased (ms): no recording older than this is to be kept. */
+    purgedBefore?: number | null;
   }
 ): { recover: string[]; remove: string[]; timelines: string[] } {
   const createdAt = (name: string) => Number(name.match(/(\d+)\.wav$/i)?.[1] ?? 0);
@@ -31,7 +35,8 @@ export function orphanedFiles(
   const remove: string[] = [];
   for (const file of files.audio) {
     if (!/\.wav$/i.test(file.name) || inUse.has(file.name) || createdAt(file.name) >= o.createdBefore) continue;
-    if (purging.has(file.name) || recoverablePcmBytes(file.size) === 0) remove.push(file.name);
+    const erased = o.purgedBefore != null && createdAt(file.name) < o.purgedBefore;
+    if (erased || purging.has(file.name) || recoverablePcmBytes(file.size) === 0) remove.push(file.name);
     else recover.push(file.name);
   }
 

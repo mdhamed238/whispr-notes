@@ -48,6 +48,15 @@ describe('recordings no note refers to', () => {
   });
 });
 
+test('after "Delete all data", every recording older than the erase is removed, never recovered', () => {
+  const files = [wav('note-100.wav'), wav('note-4999.wav'), wav('note-6000.wav')];
+  expect(orphanedFiles({ audio: files, timelines: [] }, [], { ...LAUNCH, purgedBefore: 5000 })).toEqual({
+    recover: ['note-6000.wav'],
+    remove: ['note-100.wav', 'note-4999.wav'],
+    timelines: [],
+  });
+});
+
 test('timelines and peaks of missing notes are orphaned', () => {
   const notes = [{ id: '100', audioUri: null }];
   expect(
