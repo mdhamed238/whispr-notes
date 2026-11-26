@@ -116,6 +116,32 @@ async function saveJob(job: Job): Promise<void> {
   );
 }
 
+// A job's `createdAt` is its identity: asking again for the same note and
+// kind replaces the row with a new one. Stamps never repeat, even within a
+// millisecond.
+let lastStamp = 0;
+function nextStamp(): string {
+  lastStamp = Math.max(Date.now(), lastStamp + 1);
+  return new Date(lastStamp).toISOString();
+}
+
+/**
+ * Whether the row for this note and kind is still the one this run was
+ * started for. It isn't once the job was cancelled (no row) or asked for
+ * again (a newer row) while the run was in flight; what the run then finds
+ * in the table belongs to someone else and must be left alone.
+ */
+async function ownsRow(job: Job): Promise<boolean> {
+  const row = (await loadJobs()).find((j) => j.noteId === job.noteId && j.kind === job.kind);
+  return row?.createdAt === job.createdAt;
+}
+
+/** The summary (or just the AI title) for a note whose transcript is settled. */
+async function queueSummary(noteId: string): Promise<void> {
+  if (!runners.summarize) return;
+  await saveJob({ noteId, kind: 'summarize', state: 'pending', attempts: 0, createdAt: nextStamp() });
+}
+
 async function removeJob(noteId: string, kind?: JobKind): Promise<void> {
   const db = await getDb();
   if (kind) await db.runAsync('DELETE FROM jobs WHERE note_id = ? AND kind = ?', noteId, kind);
@@ -161,7 +187,7 @@ export async function start(o: { diedInBackground?: boolean } = {}): Promise<voi
 }
 
 export async function enqueue(noteId: string, kind: JobKind): Promise<void> {
-  await saveJob({ noteId, kind, state: 'pending', attempts: 0, createdAt: new Date().toISOString() });
+  await saveJob({ noteId, kind, state: 'pending', attempts: 0, createdAt: nextStamp() });
   if (kind === 'enhance') {
     await notesRepo.updateNote(noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
   }
@@ -218,33 +244,47 @@ async function pump(): Promise<void> {
       current = { job: running, controller };
       await publish();
 
+      let failure: unknown = null;
+      let failed = false;
       try {
         const runner = runners[job.kind];
         if (runner) await runner(job.noteId, controller.signal, running);
-        await removeJob(job.noteId, job.kind);
       } catch (error) {
-        if (error instanceof AbortedError || controller.signal.aborted) {
+        failure = error;
+        failed = true;
+      }
+
+      try {
+        if (!(await ownsRow(running))) {
+          // Cancelled or asked for again while it ran. Whatever row exists
+          // now is that newer request: it is neither removed nor failed here.
+          if (failed && !(failure instanceof AbortedError)) {
+            console.warn(`AI job ${job.kind} for ${job.noteId} failed after it was replaced:`, failure);
+          }
+        } else if (!failed || failure instanceof AbortedError || controller.signal.aborted) {
           await removeJob(job.noteId, job.kind);
         } else if (defersFailure({ platform: Platform.OS, appActive })) {
           // Off screen on iOS: this says the app was in the background, not
           // that the job or the engine is bad. Nothing is counted or
-          // blacklisted; the job waits for the app to come back.
-          console.warn(`AI job ${job.kind} for ${job.noteId} was interrupted in the background:`, error);
+          // blacklisted; the job waits for the app to come back. The flag is
+          // set first: if the app returns during the writes below, it is
+          // cleared again and the loop carries straight on.
+          deferred = true;
+          console.warn(`AI job ${job.kind} for ${job.noteId} was interrupted in the background:`, failure);
           await saveJob({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
           if (job.kind === 'enhance') {
             await notesRepo.updateNote(job.noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
           }
           await releaseEngine();
-          deferred = true;
-        } else if (error instanceof EngineLoadError && !isTransientEngineError(error)) {
+        } else if (failure instanceof EngineLoadError && !isTransientEngineError(failure)) {
           // A real load failure (memory, corrupt model): remember it and
           // retry on the next engine down (chooseEngine skips failed ones).
-          console.warn(error.message);
-          const failed = new Set(peekSettings().failedEngines);
-          failed.add(error.engine);
-          await updateSettings({ failedEngines: [...failed] });
+          console.warn(failure.message);
+          const failedEngines = new Set(peekSettings().failedEngines);
+          failedEngines.add(failure.engine);
+          await updateSettings({ failedEngines: [...failedEngines] });
           const spoken = effectiveLanguage(peekSettings().transcriptionLanguage, getAppLanguage());
-          const giveUp = fallbackEngine(error.engine, spoken) === null;
+          const giveUp = fallbackEngine(failure.engine, spoken) === null;
           await saveJob({ ...running, state: giveUp ? 'failed' : 'pending' });
           if (giveUp) {
             await notesRepo.updateNote(job.noteId, { enhancement: 'failed', enhancementProgress: 0 }).catch(() => undefined);
@@ -254,7 +294,7 @@ async function pump(): Promise<void> {
           // Includes transient load failures (model still downloading while
           // offline): the note is marked failed and can be re-transcribed,
           // without blacklisting the engine.
-          console.warn(`AI job ${job.kind} failed for ${job.noteId}:`, error);
+          console.warn(`AI job ${job.kind} failed for ${job.noteId}:`, failure);
           await saveJob({ ...running, state: 'failed' });
           if (job.kind === 'enhance') {
             await notesRepo.updateNote(job.noteId, { enhancement: 'failed', enhancementProgress: 0 }).catch(() => undefined);
@@ -382,8 +422,11 @@ async function runEnhance(noteId: string, signal: AbortSignal, job: Job): Promis
     const stored = await notesRepo.getNote(noteId);
     if (!stored) return;
     // The user's edit wins outright; timings would describe replaced words.
-    if (!result || stored.transcription !== transcriptAtStart) {
+    // Their text still gets its summary and title.
+    const edited = stored.transcription !== transcriptAtStart;
+    if (!result || edited) {
       await notesRepo.updateNote(noteId, { enhancement: 'done', enhancementProgress: 1 });
+      if (edited) await queueSummary(noteId);
       return;
     }
 
@@ -395,15 +438,14 @@ async function runEnhance(noteId: string, signal: AbortSignal, job: Job): Promis
     if (!written) {
       // An edit landed between the read and the write: keep it.
       await notesRepo.updateNote(noteId, { enhancement: 'done', enhancementProgress: 1 });
+      await queueSummary(noteId);
       return;
     }
     // Only once the text it describes is the stored text.
     if (result.segments.length > 0) saveTimeline(noteId, result.segments);
 
     // Summary or AI title next (the runner decides which, see summarizer).
-    if (runners.summarize) {
-      await saveJob({ noteId, kind: 'summarize', state: 'pending', attempts: 0, createdAt: new Date().toISOString() });
-    }
+    await queueSummary(noteId);
   } finally {
     setEnhanceProgress(noteId, null);
   }

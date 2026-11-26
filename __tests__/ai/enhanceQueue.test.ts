@@ -1,0 +1,310 @@
+/**
+ * The real queue, driven over an in-memory job table. Everything native it
+ * reaches (database, speech engines, settings storage) is replaced; the
+ * pump, the job bookkeeping and the write rules are the code under test.
+ */
+import type { Note } from '../../types';
+
+type Row = { note_id: string; kind: string; state: string; attempts: number; created_at: string };
+type Result = { text: string; segments: never[]; language: string } | null;
+interface FakeEngine {
+  id: string;
+  transcribeFile: jest.Mock;
+  release: jest.Mock;
+}
+type Transcribe = (uri: string, o: { signal: AbortSignal }) => Promise<Result>;
+
+let mockPlatform: 'ios' | 'android' = 'android';
+let mockJobs: Row[] = [];
+let mockNotes = new Map<string, Partial<Note> & { id: string }>();
+let mockSettings: { failedEngines: string[]; engineStrikes: Record<string, number>; tierOverride: null; transcriptionLanguage: string };
+let mockPro = false;
+let mockEngines: FakeEngine[] = [];
+let mockTranscribe: Transcribe;
+/** Throw from here to make an engine fail to load. */
+let mockLoad: (id: string) => void = () => {};
+let mockOnUpdateNote: (id: string, patch: Partial<Note>) => void = () => {};
+const mockSummarize = jest.fn(async (_noteId: string) => {});
+/** Everything that happened, in order, for tests about ordering. */
+let mockLog: string[] = [];
+let mockTick = 0;
+
+// Only the platform is read from React Native here; the rest is what Expo's test setup looks for.
+jest.mock('react-native', () => ({
+  Platform: {
+    get OS() {
+      return mockPlatform;
+    },
+  },
+  NativeModules: {},
+  TurboModuleRegistry: { get: () => null },
+}));
+jest.mock('../../i18n', () => ({ getAppLanguage: () => 'en' }));
+jest.mock('../../services/billing/entitlement', () => ({ isProNow: () => mockPro }));
+jest.mock('../../services/settings', () => ({
+  peekSettings: () => mockSettings,
+  updateSettings: async (patch: object) => Object.assign(mockSettings, patch),
+}));
+jest.mock('../../services/liveWhisper', () => ({ releaseLiveWhisperNow: async () => {} }));
+jest.mock('../../services/timelineStore', () => ({ saveTimeline: () => {} }));
+jest.mock('../../services/ai/device', () => ({ detectTier: () => 'standard' }));
+jest.mock('../../services/ai/modelManager', () => ({
+  status: () => 'ready',
+  progress: () => 1,
+  ensure: async () => {},
+  subscribeModels: () => () => {},
+}));
+const mockCreateEngine = async (id: string): Promise<FakeEngine> => {
+  mockLog.push(`load ${id}`);
+  mockLoad(id);
+  const engine: FakeEngine = {
+    id,
+    transcribeFile: jest.fn((uri: string, o: { signal: AbortSignal }) => {
+      mockLog.push(`transcribe ${id}`);
+      return mockTranscribe(uri, o);
+    }),
+    release: jest.fn(async () => {
+      mockLog.push(`release ${id}`);
+    }),
+  };
+  mockEngines.push(engine);
+  return engine;
+};
+jest.mock('../../services/ai/engines/executorchEngine', () => ({
+  createExecutorchEngine: (kind: 'small' | 'base') => mockCreateEngine(kind === 'small' ? 'whisper-small' : 'whisper-base-en'),
+}));
+jest.mock('../../services/ai/engines/whisperRnEngine', () => ({
+  createWhisperRnEngine: (id: string) => mockCreateEngine(id),
+}));
+jest.mock('../../services/db/notesRepo', () => ({
+  getNote: async (id: string) => {
+    const note = mockNotes.get(id);
+    return note ? { ...note } : null;
+  },
+  updateNote: async (id: string, patch: Partial<Note>, o: { expectUpdatedAt?: Date } = {}) => {
+    const note = mockNotes.get(id);
+    if (!note) return false;
+    if (o.expectUpdatedAt && note.updatedAt?.getTime() !== o.expectUpdatedAt.getTime()) return false;
+    Object.assign(note, patch, { updatedAt: new Date(++mockTick) });
+    mockOnUpdateNote(id, patch);
+    return true;
+  },
+}));
+jest.mock('../../services/db/database', () => ({
+  getDb: async () => ({
+    getAllAsync: async (sql: string) => {
+      if (sql.startsWith('SELECT * FROM jobs')) return mockJobs.map((row) => ({ ...row }));
+      // Notes that claim work in progress with no enhance job behind it.
+      return [...mockNotes.values()]
+        .filter((n) => n.enhancement === 'pending' || n.enhancement === 'running')
+        .filter((n) => !mockJobs.some((row) => row.note_id === n.id && row.kind === 'enhance'))
+        .map((n) => ({ id: n.id }));
+    },
+    runAsync: async (sql: string, ...args: (string | number)[]) => {
+      if (sql.startsWith('INSERT OR REPLACE INTO jobs')) {
+        const [note_id, kind, state, attempts, created_at] = args as [string, string, string, number, string];
+        mockJobs = mockJobs.filter((row) => !(row.note_id === note_id && row.kind === kind));
+        mockJobs.push({ note_id, kind, state, attempts, created_at });
+      } else if (sql.startsWith('DELETE FROM jobs WHERE note_id = ? AND kind = ?')) {
+        mockJobs = mockJobs.filter((row) => !(row.note_id === args[0] && row.kind === args[1]));
+      } else if (sql.startsWith('DELETE FROM jobs WHERE note_id = ?')) {
+        mockJobs = mockJobs.filter((row) => row.note_id !== args[0]);
+      } else {
+        throw new Error(`Unexpected SQL: ${sql}`);
+      }
+    },
+  }),
+}));
+
+type Queue = typeof import('../../services/ai/enhanceQueue');
+type Errors = typeof import('../../services/ai/engines/types');
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const RESULT: Result = { text: 'Final text', segments: [], language: 'en' };
+
+/** Lets everything that can run, run. */
+const flush = async () => {
+  for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+/** A new app session: fresh module state over whatever the job table and the settings hold. */
+function loadQueue(o: { platform?: 'ios' | 'android' } = {}): { queue: Queue; errors: Errors } {
+  mockPlatform = o.platform ?? 'android';
+  let queue!: Queue;
+  let errors!: Errors;
+  jest.isolateModules(() => {
+    queue = require('../../services/ai/enhanceQueue');
+    errors = require('../../services/ai/engines/types');
+  });
+  queue.registerJobRunner('summarize', async (noteId) => {
+    mockLog.push(`summarize ${noteId}`);
+    await mockSummarize(noteId);
+  });
+  return { queue, errors };
+}
+
+/** A transcription that stays in flight until the test ends it. It cannot be interrupted, like an ExecuTorch pass. */
+function blocked(errors: Errors) {
+  const gate = deferred<Result>();
+  mockTranscribe = async (_uri, o) => {
+    mockTranscribe = async () => RESULT;
+    const result = await gate.promise;
+    if (o.signal.aborted) throw new errors.AbortedError();
+    return result;
+  };
+  return gate;
+}
+
+const note = (id = '1') => mockNotes.get(id)!;
+const row = (kind: string, id = '1') => mockJobs.find((r) => r.note_id === id && r.kind === kind);
+const transcriptions = () => mockLog.filter((entry) => entry.startsWith('transcribe')).length;
+
+beforeEach(() => {
+  mockJobs = [];
+  mockNotes = new Map([
+    ['1', { id: '1', title: 'Standup', transcription: 'live preview', audioUri: 'file:///audio/note-1.wav', duration: 60, enhancement: 'none', updatedAt: new Date(0) }],
+    ['2', { id: '2', title: 'Lecture', transcription: 'second', audioUri: 'file:///audio/note-2.wav', duration: 60, enhancement: 'none', updatedAt: new Date(0) }],
+  ]);
+  mockSettings = { failedEngines: [], engineStrikes: {}, tierOverride: null, transcriptionLanguage: 'auto' };
+  mockPro = false;
+  mockEngines = [];
+  mockTranscribe = async () => RESULT;
+  mockLoad = () => {};
+  mockOnUpdateNote = () => {};
+  mockSummarize.mockReset().mockResolvedValue(undefined);
+  mockLog = [];
+  mockTick = 0;
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+});
+afterEach(() => jest.restoreAllMocks());
+
+test('a queued job is transcribed, summarized and leaves nothing behind', async () => {
+  const { queue } = loadQueue();
+  await queue.enqueue('1', 'enhance');
+  await flush();
+  expect(mockLog).toEqual(['load whisper-base-en', 'transcribe whisper-base-en', 'summarize 1', 'release whisper-base-en']);
+  expect(note()).toMatchObject({ transcription: 'Final text', enhancement: 'done' });
+  expect(mockJobs).toEqual([]);
+});
+
+describe('a run only touches its own job', () => {
+  test('cancel, then transcribe again: the new request survives the old run and is carried out', async () => {
+    const { queue, errors } = loadQueue();
+    const first = blocked(errors);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    await queue.cancel('1', 'enhance');
+    await queue.enqueue('1', 'enhance');
+    first.resolve(RESULT);
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note()).toMatchObject({ transcription: 'Final text', enhancement: 'done' });
+    expect(mockJobs).toEqual([]);
+  });
+
+  test('transcribe again during a run: exactly one more run follows it', async () => {
+    const { queue, errors } = loadQueue();
+    const first = blocked(errors);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    await queue.enqueue('1', 'enhance');
+    await queue.enqueue('1', 'enhance');
+    first.resolve(RESULT);
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note().enhancement).toBe('done');
+    expect(mockJobs).toEqual([]);
+  });
+
+  test('a run that fails after it was replaced does not fail the newer request', async () => {
+    const { queue, errors } = loadQueue();
+    const first = blocked(errors);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    await queue.enqueue('1', 'enhance');
+    first.reject(new Error('boom'));
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note().enhancement).toBe('done');
+    expect(mockJobs).toEqual([]);
+  });
+
+  test('a cancelled transcription that is not asked for again leaves the note with no claim of work', async () => {
+    const { queue, errors } = loadQueue();
+    const first = blocked(errors);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    await queue.cancel('1', 'enhance');
+    first.resolve(RESULT);
+    await flush();
+    expect(transcriptions()).toBe(1);
+    expect(note()).toMatchObject({ transcription: 'live preview', enhancement: 'none' });
+    expect(mockJobs).toEqual([]);
+  });
+});
+
+test('an edit made while transcribing keeps the edit and still gets its summary and title', async () => {
+  const { queue, errors } = loadQueue();
+  const first = blocked(errors);
+  await queue.enqueue('1', 'enhance');
+  await flush();
+  Object.assign(note(), { transcription: 'My own words', updatedAt: new Date(++mockTick) });
+  first.resolve(RESULT);
+  await flush();
+  expect(note()).toMatchObject({ transcription: 'My own words', enhancement: 'done' });
+  expect(mockSummarize).toHaveBeenCalledWith('1');
+  expect(mockJobs).toEqual([]);
+});
+
+describe('on iOS, off screen', () => {
+  test('a job that fails waits for the app, uncounted, with no engine blacklisted', async () => {
+    const { queue } = loadQueue({ platform: 'ios' });
+    mockTranscribe = async () => {
+      mockTranscribe = async () => RESULT;
+      throw new Error('GPU work is not permitted in the background');
+    };
+    queue.setAppActive(false);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(row('enhance')).toMatchObject({ state: 'pending', attempts: 0 });
+    expect(note().enhancement).toBe('pending');
+    expect(mockSettings.failedEngines).toEqual([]);
+    expect(transcriptions()).toBe(1);
+
+    queue.setAppActive(true);
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note().enhancement).toBe('done');
+  });
+
+  test('coming back on screen in the same instant still runs the job', async () => {
+    const { queue } = loadQueue({ platform: 'ios' });
+    let failed = false;
+    mockTranscribe = async () => {
+      mockTranscribe = async () => RESULT;
+      failed = true;
+      throw new Error('GPU work is not permitted in the background');
+    };
+    // The user returns while the failed job is being put back.
+    mockOnUpdateNote = (_id, patch) => {
+      if (failed && patch.enhancement === 'pending') {
+        failed = false;
+        queue.setAppActive(true);
+      }
+    };
+    queue.setAppActive(false);
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(transcriptions()).toBe(2);
+    expect(note().enhancement).toBe('done');
+  });
+});
