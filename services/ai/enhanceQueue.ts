@@ -12,7 +12,12 @@
  *
  * Results are written with compare-and-swap: if the user edited the
  * transcript while the job ran, their text wins and the result is dropped.
+ *
+ * What the queue is doing is published (`subscribeQueue`) for the keeper
+ * that holds the app alive while it works (services/background/keeper).
  */
+import { Platform } from 'react-native';
+
 import { getAppLanguage } from '../../i18n';
 import * as notesRepo from '../db/notesRepo';
 import { getDb } from '../db/database';
@@ -24,7 +29,16 @@ import { detectTier } from './device';
 import { createExecutorchEngine } from './engines/executorchEngine';
 import { AbortedError, EngineLoadError, type TranscriptionEngine } from './engines/types';
 import { createWhisperRnEngine } from './engines/whisperRnEngine';
-import { Job, JobKind, isTransientEngineError, nextJob, recoverJobs } from './jobState';
+import {
+  Job,
+  JobKind,
+  type QueueSnapshot,
+  defersFailure,
+  isTransientEngineError,
+  nextJob,
+  queueSnapshot,
+  recoverJobs,
+} from './jobState';
 import { effectiveLanguage, engineLanguage } from './language';
 import { MODEL_CATALOG } from './modelCatalog';
 import * as modelManager from './modelManager';
@@ -46,6 +60,35 @@ let busy = false;
 let recordingActive = false;
 let current: { job: Job; controller: AbortController } | null = null;
 let engine: TranscriptionEngine | null = null;
+// Whether the app is on screen (see setAppActive), and whether a job that
+// failed off screen is waiting for it to come back.
+let appActive = true;
+let deferred = false;
+let snapshot: QueueSnapshot = { current: null, noteIds: [] };
+const queueListeners = new Set<() => void>();
+
+/** The running job and the notes that still have work queued. */
+export function getQueueSnapshot(): QueueSnapshot {
+  return snapshot;
+}
+
+/** Called whenever a job is queued, started, finished or cancelled. */
+export function subscribeQueue(listener: () => void): () => void {
+  queueListeners.add(listener);
+  return () => {
+    queueListeners.delete(listener);
+  };
+}
+
+async function publish(): Promise<void> {
+  try {
+    snapshot = queueSnapshot(await loadJobs(), current?.job ?? null);
+  } catch (error) {
+    console.warn('Could not read the AI queue:', error);
+    return;
+  }
+  queueListeners.forEach((listener) => listener());
+}
 
 type JobRow = { note_id: string; kind: string; state: string; attempts: number; created_at: string };
 const toJob = (r: JobRow): Job => ({
@@ -79,13 +122,17 @@ async function removeJob(noteId: string, kind?: JobKind): Promise<void> {
   else await db.runAsync('DELETE FROM jobs WHERE note_id = ?', noteId);
 }
 
-/** Call once at launch. */
-export async function start(): Promise<void> {
+/**
+ * Call once at launch. `diedInBackground`: the previous process ended while
+ * the app was off screen, so a job it left running was stopped by the
+ * system rather than by a crash (see jobState.recoverJobs).
+ */
+export async function start(o: { diedInBackground?: boolean } = {}): Promise<void> {
   if (started) return;
   started = true;
   try {
     const jobs = await loadJobs();
-    const recovered = recoverJobs(jobs);
+    const recovered = recoverJobs(jobs, o);
     for (const [i, job] of recovered.entries()) {
       // Only jobs a killed app left running need touching.
       if (jobs[i].state !== 'running') continue;
@@ -109,6 +156,7 @@ export async function start(): Promise<void> {
   } catch (error) {
     console.warn('Failed to recover AI jobs:', error);
   }
+  await publish();
   void pump();
 }
 
@@ -117,6 +165,7 @@ export async function enqueue(noteId: string, kind: JobKind): Promise<void> {
   if (kind === 'enhance') {
     await notesRepo.updateNote(noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
   }
+  await publish();
   void pump();
 }
 
@@ -129,6 +178,7 @@ export async function cancel(noteId: string, kind?: JobKind): Promise<void> {
   if (!kind || kind === 'enhance') {
     await notesRepo.updateNote(noteId, { enhancement: 'none', enhancementProgress: 0 }).catch(() => undefined);
   }
+  await publish();
 }
 
 export function isJobRunning(noteId: string, kind: JobKind): boolean {
@@ -141,12 +191,24 @@ export function setRecordingActive(active: boolean): void {
   if (!active) void pump();
 }
 
+/**
+ * The app came to the screen or left it. A job that failed while it was off
+ * screen (see jobState.defersFailure) is tried again once it is back.
+ */
+export function setAppActive(active: boolean): void {
+  appActive = active;
+  if (active && deferred) {
+    deferred = false;
+    void pump();
+  }
+}
+
 async function pump(): Promise<void> {
-  if (busy || recordingActive) return;
+  if (busy || recordingActive || deferred) return;
   busy = true;
   try {
     for (;;) {
-      if (recordingActive) break;
+      if (recordingActive || deferred) break;
       const job = nextJob(await loadJobs());
       if (!job) break;
 
@@ -154,6 +216,7 @@ async function pump(): Promise<void> {
       await saveJob(running);
       const controller = new AbortController();
       current = { job: running, controller };
+      await publish();
 
       try {
         const runner = runners[job.kind];
@@ -162,6 +225,17 @@ async function pump(): Promise<void> {
       } catch (error) {
         if (error instanceof AbortedError || controller.signal.aborted) {
           await removeJob(job.noteId, job.kind);
+        } else if (defersFailure({ platform: Platform.OS, appActive })) {
+          // Off screen on iOS: this says the app was in the background, not
+          // that the job or the engine is bad. Nothing is counted or
+          // blacklisted; the job waits for the app to come back.
+          console.warn(`AI job ${job.kind} for ${job.noteId} was interrupted in the background:`, error);
+          await saveJob({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
+          if (job.kind === 'enhance') {
+            await notesRepo.updateNote(job.noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
+          }
+          await releaseEngine();
+          deferred = true;
         } else if (error instanceof EngineLoadError && !isTransientEngineError(error)) {
           // A real load failure (memory, corrupt model): remember it and
           // retry on the next engine down (chooseEngine skips failed ones).
@@ -189,11 +263,13 @@ async function pump(): Promise<void> {
       } finally {
         current = null;
       }
+      await publish();
     }
   } finally {
     busy = false;
     // Free the large models' memory once there's nothing left to do.
     if (!current) await releaseEngine();
+    await publish();
   }
 }
 

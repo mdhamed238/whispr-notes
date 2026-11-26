@@ -1,4 +1,4 @@
-import { Job, MAX_ATTEMPTS, nextJob, recoverJobs } from '../../services/ai/jobState';
+import { Job, MAX_ATTEMPTS, defersFailure, nextJob, queueSnapshot, recoverJobs } from '../../services/ai/jobState';
 
 const job = (over: Partial<Job>): Job => ({
   noteId: '1',
@@ -19,6 +19,49 @@ describe('recoverJobs', () => {
   test('pending and failed jobs are left alone', () => {
     const jobs = [job({ state: 'pending' }), job({ noteId: '2', state: 'failed' })];
     expect(recoverJobs(jobs)).toEqual(jobs);
+  });
+});
+
+describe('a death in the background is not a crash', () => {
+  test('the attempt is handed back, so the retry is not in safe mode', () => {
+    const [recovered] = recoverJobs([job({ state: 'running', attempts: 1 })], { diedInBackground: true });
+    expect(recovered).toMatchObject({ state: 'pending', attempts: 0 });
+  });
+  test('any number of background kills never fails the job', () => {
+    const [recovered] = recoverJobs([job({ state: 'running', attempts: MAX_ATTEMPTS })], { diedInBackground: true });
+    expect(recovered).toMatchObject({ state: 'pending', attempts: MAX_ATTEMPTS - 1 });
+  });
+  test('a death in the foreground still counts', () => {
+    expect(recoverJobs([job({ state: 'running', attempts: MAX_ATTEMPTS })], { diedInBackground: false })[0].state).toBe('failed');
+    expect(recoverJobs([job({ state: 'running', attempts: 1 })])[0]).toMatchObject({ state: 'pending', attempts: 1 });
+  });
+  test('jobs that were not running are left alone either way', () => {
+    const jobs = [job({ state: 'pending', attempts: 2 }), job({ noteId: '2', state: 'failed', attempts: 3 })];
+    expect(recoverJobs(jobs, { diedInBackground: true })).toEqual(jobs);
+  });
+});
+
+describe('defersFailure', () => {
+  test('only iOS, and only while the app is not active', () => {
+    expect(defersFailure({ platform: 'ios', appActive: false })).toBe(true);
+    expect(defersFailure({ platform: 'ios', appActive: true })).toBe(false);
+    expect(defersFailure({ platform: 'android', appActive: false })).toBe(false);
+  });
+});
+
+describe('queueSnapshot', () => {
+  test('lists each note with pending or running work once, oldest first, and names the running job', () => {
+    const running = job({ noteId: 'b', state: 'running', createdAt: '2026-01-02T00:00:00.000Z' });
+    const jobs = [
+      job({ noteId: 'c', kind: 'summarize', createdAt: '2026-01-03T00:00:00.000Z' }),
+      running,
+      job({ noteId: 'b', kind: 'summarize', createdAt: '2026-01-02T00:00:01.000Z' }),
+      job({ noteId: 'a', state: 'failed', createdAt: '2026-01-01T00:00:00.000Z' }),
+    ];
+    expect(queueSnapshot(jobs, running)).toEqual({ current: { noteId: 'b', kind: 'enhance' }, noteIds: ['b', 'c'] });
+  });
+  test('an empty queue has no notes and no running job', () => {
+    expect(queueSnapshot([], null)).toEqual({ current: null, noteIds: [] });
   });
 });
 
