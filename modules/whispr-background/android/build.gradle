@@ -1,0 +1,22 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.whisprbackground'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.whisprbackground"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}
+
+dependencies {
+  // HeadlessJsTaskContext, UiThreadUtil. The version comes from React Native's Gradle plugin.
+  implementation 'com.facebook.react:react-android'
+  // NotificationCompat, ContextCompat.
+  implementation 'androidx.core:core-ktx:1.15.0'
+}
