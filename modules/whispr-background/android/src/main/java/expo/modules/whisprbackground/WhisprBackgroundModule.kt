@@ -7,6 +7,7 @@ import com.facebook.react.bridge.ReactContext
 import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
 import com.facebook.react.jstasks.HeadlessJsTaskContext
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -28,30 +29,37 @@ class WhisprBackgroundModule : Module() {
     OnCreate {
       ProcessingService.onStopped = {
         stopHeadlessTask()
-        sendEvent(WORK_STOPPED_EVENT, mapOf<String, Any?>())
+        try {
+          sendEvent(WORK_STOPPED_EVENT, mapOf<String, Any?>())
+        } catch (error: Exception) {
+          // The app is being torn down with the service: nobody is listening.
+          Log.w(TAG, "Could not report that the service stopped", error)
+        }
       }
     }
 
     OnDestroy {
       ProcessingService.onStopped = null
       stopHeadlessTask()
-      ProcessingService.stop()
+      ProcessingService.stop(appContext.reactContext)
     }
 
+    // The three calls that touch the service run on the main thread, where
+    // the service's own callbacks run: a start can't overlap a stop.
     AsyncFunction("startWork") { title: String, text: String, progress: Double?, url: String?, channelName: String ->
       val started = ProcessingService.start(context, WorkContent(title, text, progress, url, channelName))
       if (started) startHeadlessTask()
       started
-    }
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("updateWork") { title: String, text: String, progress: Double?, url: String?, channelName: String ->
       ProcessingService.update(context, WorkContent(title, text, progress, url, channelName))
-    }
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("stopWork") {
       stopHeadlessTask()
-      ProcessingService.stop()
-    }
+      ProcessingService.stop(context)
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("notify") { id: String, title: String, body: String, url: String?, channelName: String ->
       WorkNotifications.showReady(context, id, title, body, url, channelName)

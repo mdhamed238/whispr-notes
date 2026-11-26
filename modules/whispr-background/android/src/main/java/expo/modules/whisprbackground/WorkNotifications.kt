@@ -65,6 +65,15 @@ internal object WorkNotifications {
     show(context, null, PROCESSING_ID, processing(context, content))
   }
 
+  /** Removes the ongoing notification, in case one outlived its service. */
+  fun cancelProcessing(context: Context) {
+    try {
+      manager(context).cancel(PROCESSING_ID)
+    } catch (error: Exception) {
+      Log.w(TAG, "Could not remove the notification", error)
+    }
+  }
+
   /** "Your note is ready". One per id: a later one for the same id replaces it. */
   fun showReady(context: Context, id: String, title: String, body: String, url: String?, channelName: String) {
     ensureChannel(context, READY_CHANNEL, channelName, NotificationManager.IMPORTANCE_DEFAULT)

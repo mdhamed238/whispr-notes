@@ -21,11 +21,31 @@ import { isAvailable as hasNativeModule } from '../../modules/whispr-background'
 /** Ships in modules/whispr-background (android/src/main/res/drawable). */
 const ICON = 'ic_stat_whispr';
 
+/**
+ * The least time between showing the notice and hiding it. Showing starts
+ * the library's service and hiding stops it; a service that is stopped
+ * before it has entered the foreground makes Android kill the app. A take
+ * that ends this soon (stopped at once, or interrupted as it starts) keeps
+ * its notice for the rest of this time.
+ */
+const MIN_SHOWN_MS = 1000;
+
+let visible = false;
+let shownAt = 0;
+let pendingHide: ReturnType<typeof setTimeout> | null = null;
+
 const warn = (what: string) => (error: unknown) => console.warn(`Could not ${what} the recording notification:`, error);
 
 /** Shows the notice, or updates it. Call once the recorder has started, and on every pause and resume. */
 export function showRecordingNotice(paused: boolean): void {
   if (Platform.OS !== 'android') return;
+  // A take that starts while the last one's notice is still coming down keeps it.
+  if (pendingHide) clearTimeout(pendingHide);
+  pendingHide = null;
+  if (!visible) {
+    visible = true;
+    shownAt = Date.now();
+  }
   try {
     void RecordingNotificationManager?.show({
       title: 'WhisprNotes',
@@ -42,6 +62,18 @@ export function showRecordingNotice(paused: boolean): void {
 
 export function hideRecordingNotice(): void {
   if (Platform.OS !== 'android') return;
+  const wait = visible ? MIN_SHOWN_MS - (Date.now() - shownAt) : 0;
+  if (wait > 0) {
+    pendingHide ??= setTimeout(hideNow, wait);
+    return;
+  }
+  hideNow();
+}
+
+function hideNow(): void {
+  if (pendingHide) clearTimeout(pendingHide);
+  pendingHide = null;
+  visible = false;
   try {
     void RecordingNotificationManager?.hide()?.catch(warn('hide'));
   } catch (error) {

@@ -27,9 +27,10 @@ jest.mock('../../modules/whispr-background', () => ({
 
 import { hideRecordingNotice, onRecordingNoticeAction, showRecordingNotice } from '../../services/background/recordingNotice';
 
-const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+const settle = () => new Promise<void>((resolve) => jest.requireActual('timers').setImmediate(resolve));
 
 beforeEach(() => {
+  jest.useFakeTimers();
   jest.replaceProperty(Platform, 'OS', 'android');
   mockShow.mockReset().mockResolvedValue(undefined);
   mockHide.mockReset().mockResolvedValue(undefined);
@@ -37,7 +38,14 @@ beforeEach(() => {
   mockManagerPresent = true;
   mockNativeAvailable = true;
 });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  // Take down whatever the test left up, while its clock still exists.
+  mockHide.mockReset().mockResolvedValue(undefined);
+  hideRecordingNotice();
+  jest.runOnlyPendingTimers();
+  jest.restoreAllMocks();
+  jest.useRealTimers();
+});
 
 test('on Android the notice shows the app name, the state and the app icon', () => {
   showRecordingNotice(false);
@@ -79,10 +87,41 @@ test('a notice that cannot be shown or hidden never throws or rejects', async ()
   mockHide.mockRejectedValue(new Error('gone'));
   expect(() => {
     showRecordingNotice(false);
+    jest.advanceTimersByTime(5000);
     hideRecordingNotice();
   }).not.toThrow();
   await settle();
   expect(warn).toHaveBeenCalledTimes(2);
+});
+
+describe('a take stopped the moment it started', () => {
+  // The library's service must have entered the foreground before it is
+  // stopped, or Android kills the app; hiding too early would stop it first.
+  test('keeps its notice for a moment, then takes it down', () => {
+    showRecordingNotice(false);
+    hideRecordingNotice();
+    expect(mockHide).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(999);
+    expect(mockHide).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(mockHide).toHaveBeenCalledTimes(1);
+  });
+
+  test('a take that ran for a while is taken down at once', () => {
+    showRecordingNotice(false);
+    jest.advanceTimersByTime(1500);
+    showRecordingNotice(true);
+    hideRecordingNotice();
+    expect(mockHide).toHaveBeenCalledTimes(1);
+  });
+
+  test('a new take started meanwhile keeps the notice', () => {
+    showRecordingNotice(false);
+    hideRecordingNotice();
+    showRecordingNotice(false);
+    jest.advanceTimersByTime(5000);
+    expect(mockHide).not.toHaveBeenCalled();
+  });
 });
 
 test('a library without the manager (an older build) is tolerated', () => {

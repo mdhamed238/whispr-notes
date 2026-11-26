@@ -9,6 +9,13 @@ jest.mock('react-native-audio-api', () => ({
   },
 }));
 
+let mockNativeAvailable = true;
+jest.mock('../../modules/whispr-background', () => ({
+  get isAvailable() {
+    return mockNativeAvailable;
+  },
+}));
+
 import { ensureNotificationPermission, shouldAskForNotifications } from '../../services/background/notificationPermission';
 import { peekSettings, updateSettings } from '../../services/settings';
 
@@ -16,6 +23,7 @@ beforeEach(async () => {
   jest.replaceProperty(Platform, 'OS', 'android');
   mockCheck.mockReset().mockResolvedValue('Undetermined');
   mockRequest.mockReset().mockResolvedValue('Granted');
+  mockNativeAvailable = true;
   await updateSettings({ notificationsAsked: false });
 });
 afterEach(() => jest.restoreAllMocks());
@@ -46,6 +54,17 @@ test('permission already granted: nothing is asked and nothing is recorded', asy
   await ensureNotificationPermission();
   expect(mockRequest).not.toHaveBeenCalled();
   expect(peekSettings().notificationsAsked).toBe(false);
+});
+
+test('a build without the native module does not ask: its manifest lacks the permission, and the one question would be wasted', async () => {
+  mockNativeAvailable = false;
+  await ensureNotificationPermission();
+  expect(mockRequest).not.toHaveBeenCalled();
+  expect(peekSettings().notificationsAsked).toBe(false);
+  // The next build, with the module, still gets to ask.
+  mockNativeAvailable = true;
+  await ensureNotificationPermission();
+  expect(mockRequest).toHaveBeenCalledTimes(1);
 });
 
 test('on iOS nothing is checked or asked', async () => {

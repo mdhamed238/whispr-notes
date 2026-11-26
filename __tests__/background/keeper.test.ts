@@ -262,6 +262,27 @@ describe('when the service cannot run', () => {
   });
 });
 
+test('coming back on screen re-asserts the service: it may have been taken down while the app was away', async () => {
+  const { keeper, native, transcribing } = setup();
+  transcribing(0.1);
+  await keeper.refresh();
+  expect(native.startWork).toHaveBeenCalledTimes(1);
+  // e.g. the app was swiped away (the service stops with the task) and reopened, or iOS ran out its grace.
+  await keeper.appBecameActive();
+  expect(native.startWork).toHaveBeenCalledTimes(2);
+  transcribing(0.2);
+  await keeper.refresh();
+  expect(native.startWork).toHaveBeenCalledTimes(2);
+  expect(native.updateWork).toHaveBeenCalledTimes(1);
+});
+
+test('coming back on screen with nothing to do starts nothing', async () => {
+  const { keeper, native } = setup();
+  await keeper.appBecameActive();
+  expect(native.startWork).not.toHaveBeenCalled();
+  expect(native.stopWork).not.toHaveBeenCalled();
+});
+
 test('refreshes arriving together start the service once', async () => {
   const { keeper, native, transcribing } = setup();
   transcribing(0.1);

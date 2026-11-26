@@ -21,9 +21,19 @@ import androidx.core.content.ContextCompat
  * the JavaScript side starts it as soon as there is work, not when the app
  * leaves the screen. The system limits this kind of service to six hours in
  * twenty-four and calls [onTimeout] when they are used up.
+ *
+ * [start], [update] and [stop] are called on the main thread, like the
+ * service's own callbacks, so none of them can interleave with another.
  */
 class ProcessingService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
+
+  // startForeground has been called. Until then the service must not be
+  // stopped: Android kills an app whose foreground service stops first.
+  private var inForeground = false
+
+  // The service is stopping because the app asked it to.
+  private var finishing = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -50,6 +60,7 @@ class ProcessingService : Service() {
       finish()
       return START_NOT_STICKY
     }
+    inForeground = true
     if (stopRequested) {
       finish()
       return START_NOT_STICKY
@@ -68,6 +79,10 @@ class ProcessingService : Service() {
   override fun onDestroy() {
     releaseWakeLock()
     if (instance === this) instance = null
+    // Ended by the system rather than by the app: the task was swiped away
+    // (stopWithTask), or the process is being reclaimed. Say so, so that the
+    // service is started again when the app is next on screen.
+    if (!finishing) onStopped?.invoke()
     super.onDestroy()
   }
 
@@ -102,6 +117,7 @@ class ProcessingService : Service() {
   }
 
   private fun finish() {
+    finishing = true
     // From here on a new start must create a new service.
     if (instance === this) instance = null
     releaseWakeLock()
@@ -134,7 +150,8 @@ class ProcessingService : Service() {
       stopRequested = false
       val running = instance
       if (running != null) {
-        WorkNotifications.showProcessing(running, work)
+        // One that is still on its way to the foreground shows `content` when it gets there.
+        if (running.inForeground) WorkNotifications.showProcessing(running, work)
         return true
       }
       return try {
@@ -148,20 +165,31 @@ class ProcessingService : Service() {
 
     internal fun update(context: Context, work: WorkContent) {
       content = work
-      if (instance != null && !stopRequested) WorkNotifications.showProcessing(context, work)
+      if (instance?.inForeground == true && !stopRequested) WorkNotifications.showProcessing(context, work)
     }
 
     /**
-     * Stops the service. One that has been started but not created yet is
-     * stopped in onStartCommand, after its mandatory startForeground call.
+     * Stops the service. One that has not reached the foreground yet (started
+     * a moment ago) is left to get there: onStartCommand stops it right after
+     * its mandatory startForeground call.
      */
-    internal fun stop() {
+    internal fun stop(context: Context?) {
       stopRequested = true
-      val running = instance ?: return
-      Handler(Looper.getMainLooper()).post {
+      onMainThread {
         // A start that arrived in the meantime keeps the service.
-        if (stopRequested) running.finish()
+        if (stopRequested) {
+          val running = instance
+          if (running == null) {
+            if (context != null) WorkNotifications.cancelProcessing(context)
+          } else if (running.inForeground) {
+            running.finish()
+          }
+        }
       }
+    }
+
+    private fun onMainThread(block: () -> Unit) {
+      if (Looper.myLooper() == Looper.getMainLooper()) block() else Handler(Looper.getMainLooper()).post(block)
     }
   }
 }

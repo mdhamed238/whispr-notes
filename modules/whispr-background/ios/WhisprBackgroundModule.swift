@@ -45,9 +45,11 @@ public final class WhisprBackgroundModule: Module {
     guard task == .invalid else {
       return
     }
-    // The handler runs on the main queue when the time is nearly up.
+    // The handler runs on the main queue when the time is nearly up. The
+    // JavaScript side is told, so it asks again when the app is next on screen.
     task = UIApplication.shared.beginBackgroundTask(withName: "WhisprNotes processing") { [weak self] in
       self?.end()
+      self?.sendEvent("onWorkStopped", [:])
     }
   }
 

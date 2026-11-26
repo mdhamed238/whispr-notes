@@ -108,9 +108,9 @@ Notes:
 - **Audio:** Not collected (processed on device only).
 - Foreground service declarations (Play Console → App content → Foreground service permissions; each type
   needs a description and a short screen recording):
-  - **Microphone** and **Media playback** (the audio library's service): recording continues with the
-    screen off or the app in the background. Started when the user taps Record; an ongoing notification
-    with a pause/resume button is shown until the take stops.
+  - **Microphone** (the audio library's service): recording continues with the screen off or the app in
+    the background. Started when the user taps Record; an ongoing notification with a pause/resume
+    button is shown until the take stops. Media playback is not declared: the app has no such service.
   - **Media processing** (Android 15+) and **Data sync** (Android 10–14, where media processing does not
     exist): on-device transcription and summarizing of the user's own recording. Started by the user
     saving a recording, importing an audio file or tapping Summarize; an ongoing notification shows the

@@ -63,6 +63,10 @@ export function createKeeper(deps: KeeperDeps): Keeper {
   let refused = false;
   // The system stopped the service: wait for the app to be on screen.
   let stoppedBySystem = false;
+  // The app is back on screen: the service may have gone while it was away
+  // without a word (swiped away, or iOS ran out its grace), so start it again.
+  // Starting a service that is running only refreshes its notification.
+  let reassert = false;
 
   async function contentFor(noteId: string, snapshot: QueueSnapshot): Promise<WorkContent> {
     let title = titles.get(noteId);
@@ -103,6 +107,11 @@ export function createKeeper(deps: KeeperDeps): Keeper {
   }
 
   async function pass(): Promise<void> {
+    if (reassert) {
+      reassert = false;
+      serviceOn = false;
+      shown = null;
+    }
     const snapshot = deps.queue();
     const summaryNotes = deps.summaryNotes();
     const now = busyNotes(snapshot.noteIds, summaryNotes);
@@ -180,6 +189,7 @@ export function createKeeper(deps: KeeperDeps): Keeper {
     appBecameActive() {
       refused = false;
       stoppedBySystem = false;
+      reassert = true;
       return refresh();
     },
     workStopped() {

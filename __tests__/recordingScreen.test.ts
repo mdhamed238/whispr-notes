@@ -57,6 +57,11 @@ jest.mock('expo-file-system/legacy', () => ({ deleteAsync: async () => {} }));
 const mockShowNotice = jest.fn((_paused: boolean) => {});
 const mockHideNotice = jest.fn();
 let mockNoticeHandlers: { pause(): void; resume(): void } | null = null;
+let mockPermissionAsked: Promise<void> = Promise.resolve();
+const mockEnsurePermission = jest.fn(() => mockPermissionAsked);
+jest.mock('../services/background/notificationPermission', () => ({
+  ensureNotificationPermission: () => mockEnsurePermission(),
+}));
 jest.mock('../services/background/recordingNotice', () => ({
   showRecordingNotice: (paused: boolean) => mockShowNotice(paused),
   hideRecordingNotice: () => mockHideNotice(),
@@ -184,6 +189,8 @@ beforeEach(async () => {
   mockModelLoads = 0;
   mockShowNotice.mockClear();
   mockHideNotice.mockClear();
+  mockPermissionAsked = Promise.resolve();
+  mockEnsurePermission.mockClear();
   mockStart.mockReset().mockResolvedValue({ status: 'success' });
   mockNativeStop.mockReset().mockImplementationOnce(() => mockStop.promise).mockResolvedValue({ status: 'success' });
   await act(async () => { screen = create(React.createElement(RecordScreen)); });
@@ -426,6 +433,20 @@ describe('recording in the background', () => {
     await act(async () => { button('Pause').props.onPress(); });
     error.mockRestore();
     expect(mockShowNotice.mock.calls).toEqual([[false]]);
+  });
+
+  test('the notification question is settled before the microphone opens, so no dialog covers the first words', async () => {
+    const asked = deferred<void>();
+    mockPermissionAsked = asked.promise;
+    await act(async () => { recordButton().props.onPress(); });
+    expect(mockEnsurePermission).toHaveBeenCalledTimes(1);
+    expect(mockStart).not.toHaveBeenCalled();
+    expect(mockShowNotice).not.toHaveBeenCalled();
+
+    await act(async () => { asked.resolve(); });
+    expect(mockStart).toHaveBeenCalledTimes(1);
+    expect(mockShowNotice.mock.calls).toEqual([[false]]);
+    expect(recordButton().props.accessibilityLabel).toBe('Stop recording');
   });
 
   test('leaving the screen mid-take takes the notice down', async () => {

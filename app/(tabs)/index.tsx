@@ -19,6 +19,7 @@ import { formatDateTime, useI18n } from '@/i18n';
 import * as notesRepo from '@/services/db/notesRepo';
 import * as enhanceQueue from '@/services/ai/enhanceQueue';
 import { effectiveLanguage, livePreviewEngine } from '@/services/ai/language';
+import { ensureNotificationPermission } from '@/services/background/notificationPermission';
 import { hideRecordingNotice, onRecordingNoticeAction, showRecordingNotice } from '@/services/background/recordingNotice';
 import { MODEL_CATALOG, formatBytes } from '@/services/ai/modelCatalog';
 import { fallbackTitle } from '@/services/ai/prompts';
@@ -529,6 +530,11 @@ function RecordingSession({ onSessionReset }: { onSessionReset: () => void }) {
           });
           return false;
         }
+        // Android asks once whether notifications may be shown (the recording
+        // notice is one). Settled before the microphone opens, so no dialog
+        // covers the first words; the take starts whatever the answer.
+        await ensureNotificationPermission();
+        if (!mountedRef.current) return false;
         streamingSessionRef.current = withStream;
 
         // Keep the motor out of the captured audio, including the first word.

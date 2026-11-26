@@ -9,6 +9,7 @@
 import { Platform } from 'react-native';
 import { AudioManager } from 'react-native-audio-api';
 
+import { isAvailable as hasNativeModule } from '../../modules/whispr-background';
 import { getSettings, updateSettings } from '../settings';
 
 export function shouldAskForNotifications(a: { platform: string; status: string; asked: boolean }): boolean {
@@ -17,9 +18,15 @@ export function shouldAskForNotifications(a: { platform: string; status: string;
 
 let asking: Promise<void> | null = null;
 
-/** Call while the app is on screen. Never rejects. */
+/**
+ * Call while the app is on screen. Never rejects.
+ *
+ * The permission is declared by the native module (modules/whispr-background).
+ * A build made before the module existed doesn't declare it, so Android would
+ * refuse without showing anything and the one question would be spent.
+ */
 export function ensureNotificationPermission(): Promise<void> {
-  if (Platform.OS !== 'android') return Promise.resolve();
+  if (Platform.OS !== 'android' || !hasNativeModule) return Promise.resolve();
   // Two callers at the same moment share one question.
   asking ??= ask().finally(() => {
     asking = null;
