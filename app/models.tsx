@@ -22,6 +22,7 @@ import { Radius } from '@/constants/theme';
 import { useDeviceTier } from '@/hooks/useDeviceTier';
 import { usePro } from '@/hooks/usePro';
 import { useI18n, type TKey } from '@/i18n';
+import * as enhanceQueue from '@/services/ai/enhanceQueue';
 import { MODEL_CATALOG, ModelId, formatBytes } from '@/services/ai/modelCatalog';
 import { livePreviewEngine } from '@/services/ai/language';
 import * as modelManager from '@/services/ai/modelManager';
@@ -86,6 +87,13 @@ export default function ModelsScreen() {
       actions: [{ label: t('models.remove'), icon: 'trash-outline', destructive: true, onPress: () => modelManager.remove(id) }],
     });
 
+  // Choosing a size, "Automatic" included, also gives models that failed to
+  // load before another chance: it is the one place the user can ask for that.
+  const chooseTier = (tierOverride: DeviceTier | null) => {
+    update({ tierOverride });
+    void enhanceQueue.forgetEngineFailures();
+  };
+
   const pickTier = () =>
     sheet.open({
       title: t('models.size'),
@@ -94,12 +102,12 @@ export default function ModelsScreen() {
         {
           label: t('models.sizeAutomatic', { tier: t(TIER_COPY[detected].label) }),
           icon: settings.tierOverride === null ? 'checkmark' : undefined,
-          onPress: () => update({ tierOverride: null }),
+          onPress: () => chooseTier(null),
         },
         ...(['flagship', 'standard', 'lite'] as DeviceTier[]).map((option) => ({
           label: t(TIER_COPY[option].label),
           icon: settings.tierOverride === option ? ('checkmark' as const) : undefined,
-          onPress: () => update({ tierOverride: option, failedEngines: [] }),
+          onPress: () => chooseTier(option),
         })),
       ],
     });

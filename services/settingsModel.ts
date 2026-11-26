@@ -34,8 +34,10 @@ export interface Settings {
   proCache: { isPro: boolean; checkedAt: string } | null;
   /** Developer-only override for testing Pro without store setup. */
   devProOverride: boolean;
-  /** Engines that failed to load on this device; skipped on later runs. */
+  /** Engines given up on after failing to load twice; skipped on later runs (see ai/engineHealth). */
   failedEngines: string[];
+  /** Failed loads per engine since its last successful one. */
+  engineStrikes: Record<string, number>;
   /**
    * The notification permission was asked for once (Android). The system
    * can't tell "never asked" from "don't ask again", so the app remembers.
@@ -76,11 +78,22 @@ export const DEFAULT_SETTINGS: Settings = {
   proCache: null,
   devProOverride: false,
   failedEngines: [],
+  engineStrikes: {},
   notificationsAsked: false,
 };
 
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((item) => typeof item === 'string');
+
+/** Whole positive counts only; anything else in storage is dropped. */
+function counts(v: unknown): Record<string, number> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  return Object.fromEntries(
+    Object.entries(v as Record<string, unknown>).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isInteger(entry[1]) && entry[1] > 0
+    )
+  );
+}
 
 /** Validates stored settings field by field; anything invalid takes its default. */
 export function mergeSettings(stored: unknown): Settings {
@@ -114,6 +127,7 @@ export function mergeSettings(stored: unknown): Settings {
     proCache,
     devProOverride: bool('devProOverride'),
     failedEngines: isStringArray(s.failedEngines) ? s.failedEngines : [],
+    engineStrikes: counts(s.engineStrikes),
     notificationsAsked: bool('notificationsAsked'),
   };
 }

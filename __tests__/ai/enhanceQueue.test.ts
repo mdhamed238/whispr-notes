@@ -311,6 +311,110 @@ describe('one heavy model at a time', () => {
   });
 });
 
+describe('a model that fails to load', () => {
+  const outOfMemory = (errors: Errors, engine: string) => (id: string) => {
+    if (id === engine) throw new errors.EngineLoadError(id as never, new Error('out of memory'));
+  };
+
+  test('once: the note is transcribed by the next model down, as a normal attempt', async () => {
+    const { queue, errors } = loadQueue();
+    mockLoad = outOfMemory(errors, 'whisper-base-en');
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog.filter((entry) => !entry.startsWith('release'))).toEqual([
+      'load whisper-base-en',
+      'load whisper-base',
+      'transcribe whisper-base',
+      'summarize 1',
+    ]);
+    expect(note()).toMatchObject({ transcription: 'Final text', enhancement: 'done' });
+    // Not the cautious decoding kept for a job that crashed the app: word timings are kept.
+    expect(mockEngines[0].transcribeFile.mock.calls[0][1]).toMatchObject({ safeMode: false });
+    expect(mockSettings).toMatchObject({ failedEngines: [], engineStrikes: { 'whisper-base-en': 1 } });
+  });
+
+  test('once: it is not tried again in that session, but is in the next, where a load that works clears it', async () => {
+    const first = loadQueue();
+    mockLoad = outOfMemory(first.errors, 'whisper-base-en');
+    await first.queue.enqueue('1', 'enhance');
+    await flush();
+    mockLoad = () => {};
+    mockLog = [];
+    await first.queue.enqueue('2', 'enhance');
+    await flush();
+    expect(mockLog).not.toContain('load whisper-base-en');
+
+    const next = loadQueue();
+    mockLog = [];
+    await next.queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog).toContain('transcribe whisper-base-en');
+    expect(mockSettings).toMatchObject({ failedEngines: [], engineStrikes: {} });
+  });
+
+  test('again in a later session: it is skipped from then on', async () => {
+    for (const noteId of ['1', '2']) {
+      const session = loadQueue();
+      mockLoad = outOfMemory(session.errors, 'whisper-base-en');
+      await session.queue.enqueue(noteId, 'enhance');
+      await flush();
+    }
+    expect(mockSettings).toMatchObject({ failedEngines: ['whisper-base-en'], engineStrikes: { 'whisper-base-en': 2 } });
+
+    const later = loadQueue();
+    mockLoad = () => {};
+    mockLog = [];
+    await later.queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog).not.toContain('load whisper-base-en');
+    expect(mockLog).toContain('transcribe whisper-base');
+  });
+
+  test('when no model is left, the note says the transcript failed instead of silently having none', async () => {
+    const { queue } = loadQueue();
+    mockSettings.failedEngines = ['whisper-base-en', 'whisper-base'];
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(note().enhancement).toBe('failed');
+    expect(note().transcription).toBe('live preview');
+    expect(transcriptions()).toBe(0);
+  });
+
+  test('every model failing in one go ends as a visible failure, not a loop', async () => {
+    const { queue, errors } = loadQueue();
+    mockLoad = (id) => {
+      throw new errors.EngineLoadError(id as never, new Error('out of memory'));
+    };
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog).toEqual(['load whisper-base-en', 'load whisper-base']);
+    expect(note().enhancement).toBe('failed');
+    expect(row('enhance')).toMatchObject({ state: 'failed' });
+  });
+
+  test('"Transcribe again" gives every model another chance', async () => {
+    const { queue } = loadQueue();
+    mockSettings.failedEngines = ['whisper-base-en', 'whisper-base'];
+    mockSettings.engineStrikes = { 'whisper-base-en': 2, 'whisper-base': 2 };
+    await queue.enqueue('1', 'enhance', { freshStart: true });
+    await flush();
+    expect(mockLog).toContain('transcribe whisper-base-en');
+    expect(note().enhancement).toBe('done');
+    expect(mockSettings).toMatchObject({ failedEngines: [], engineStrikes: {} });
+  });
+
+  test('a model still downloading is not a broken model: nothing is recorded against it', async () => {
+    const { queue, errors } = loadQueue();
+    mockLoad = (id) => {
+      throw new errors.EngineLoadError(id as never, new Error('Network request failed'));
+    };
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockSettings).toMatchObject({ failedEngines: [], engineStrikes: {} });
+    expect(note().enhancement).toBe('failed');
+  });
+});
+
 describe('on iOS, off screen', () => {
   test('a job that fails waits for the app, uncounted, with no engine blacklisted', async () => {
     const { queue } = loadQueue({ platform: 'ios' });

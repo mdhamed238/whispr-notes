@@ -26,6 +26,16 @@ test('notificationsAsked defaults to false, accepts a boolean and survives a dat
   expect(settingsAfterDataReset({ ...DEFAULT_SETTINGS, notificationsAsked: true }).notificationsAsked).toBe(true);
 });
 
+test('engineStrikes keeps counts per model and drops anything else', () => {
+  const { settingsAfterDataReset } = require('../services/settingsModel');
+  expect(mergeSettings(undefined).engineStrikes).toEqual({});
+  expect(mergeSettings({ engineStrikes: { 'whisper-small': 1 } }).engineStrikes).toEqual({ 'whisper-small': 1 });
+  expect(mergeSettings({ engineStrikes: { a: 2, b: 'x', c: -1, d: 1.5, e: 0, f: NaN } }).engineStrikes).toEqual({ a: 2 });
+  expect(mergeSettings({ engineStrikes: 'nope' }).engineStrikes).toEqual({});
+  expect(mergeSettings({ engineStrikes: [1, 2] }).engineStrikes).toEqual({});
+  expect(settingsAfterDataReset({ ...DEFAULT_SETTINGS, engineStrikes: { a: 2 } }).engineStrikes).toEqual({});
+});
+
 describe('settingsAfterDataReset', () => {
   const { settingsAfterDataReset } = require('../services/settingsModel');
   test('keeps entitlement, quota log and onboarding, resets the rest', () => {

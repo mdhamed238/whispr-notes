@@ -333,7 +333,8 @@ export default function NoteDetailScreen() {
   const handleRetranscribe = () => {
     if (!note) return;
     flushPendingSave();
-    void enhanceQueue.enqueue(note.id, 'enhance');
+    // Asked for by hand: models that failed to load before get another chance.
+    void enhanceQueue.enqueue(note.id, 'enhance', { freshStart: true });
     toast.show({ message: t('note.retranscribing') });
   };
 

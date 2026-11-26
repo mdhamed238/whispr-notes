@@ -26,6 +26,7 @@ import { peekSettings, updateSettings } from '../settings';
 import { releaseLiveWhisperNow } from '../liveWhisper';
 import { saveTimeline } from '../timelineStore';
 import { detectTier } from './device';
+import { type EngineHealth, HEALTHY, afterLoadFailure, afterLoadSuccess } from './engineHealth';
 import { createExecutorchEngine } from './engines/executorchEngine';
 import { AbortedError, EngineLoadError, type TranscriptionEngine } from './engines/types';
 import { createWhisperRnEngine } from './engines/whisperRnEngine';
@@ -43,7 +44,7 @@ import { effectiveLanguage, engineLanguage } from './language';
 import { MODEL_CATALOG } from './modelCatalog';
 import * as modelManager from './modelManager';
 import { setEnhanceProgress } from './progressStore';
-import { chooseEngine, fallbackEngine, handlesLongAudio, type EngineId } from './tiers';
+import { chooseEngine, handlesLongAudio, type EngineId } from './tiers';
 
 /** ExecuTorch engines transcribe the whole file in one call; past this they'd stall for too long. */
 const EXECUTORCH_MAX_SECONDS = 1800;
@@ -74,6 +75,9 @@ let engine: TranscriptionEngine | null = null;
 // failed off screen is waiting for it to come back.
 let appActive = true;
 let deferred = false;
+// Engines that failed to load since the app started: skipped until it
+// restarts, whatever the cause. Only a second failure is remembered for good.
+const sessionFailed = new Set<string>();
 let snapshot: QueueSnapshot = { current: null, noteIds: [] };
 const queueListeners = new Set<() => void>();
 
@@ -196,7 +200,19 @@ export async function start(o: { diedInBackground?: boolean } = {}): Promise<voi
   void pump();
 }
 
-export async function enqueue(noteId: string, kind: JobKind): Promise<void> {
+const engineHealth = (): EngineHealth => ({ strikes: peekSettings().engineStrikes, failed: peekSettings().failedEngines });
+const saveEngineHealth = (health: EngineHealth) =>
+  updateSettings({ engineStrikes: { ...health.strikes }, failedEngines: [...health.failed] });
+
+/** Every model gets another chance: after the user picks a model size, or asks to transcribe again. */
+export async function forgetEngineFailures(): Promise<void> {
+  sessionFailed.clear();
+  await saveEngineHealth(HEALTHY);
+}
+
+/** `freshStart`: asked for by hand ("Transcribe again"), so models that failed before are tried again. */
+export async function enqueue(noteId: string, kind: JobKind, o: { freshStart?: boolean } = {}): Promise<void> {
+  if (o.freshStart) await forgetEngineFailures();
   await saveJob({ noteId, kind, state: 'pending', attempts: 0, createdAt: nextStamp() });
   if (kind === 'enhance') {
     await notesRepo.updateNote(noteId, { enhancement: 'pending', enhancementProgress: 0 }).catch(() => undefined);
@@ -289,18 +305,15 @@ async function pump(): Promise<void> {
           }
           await releaseEngine();
         } else if (failure instanceof EngineLoadError && !isTransientEngineError(failure)) {
-          // A real load failure (memory, corrupt model): remember it and
-          // retry on the next engine down (chooseEngine skips failed ones).
+          // A real load failure (memory, corrupt model). The model is skipped
+          // for the rest of this session and the job goes straight to the
+          // next one down; with none left, that run fails the note visibly.
+          // Nothing crashed, so the attempt is handed back: the next run is
+          // not the cautious retry kept for a job that took the app down.
           console.warn(failure.message);
-          const failedEngines = new Set(peekSettings().failedEngines);
-          failedEngines.add(failure.engine);
-          await updateSettings({ failedEngines: [...failedEngines] });
-          const spoken = effectiveLanguage(peekSettings().transcriptionLanguage, getAppLanguage());
-          const giveUp = fallbackEngine(failure.engine, spoken) === null;
-          await saveJob({ ...running, state: giveUp ? 'failed' : 'pending' });
-          if (giveUp) {
-            await notesRepo.updateNote(job.noteId, { enhancement: 'failed', enhancementProgress: 0 }).catch(() => undefined);
-          }
+          sessionFailed.add(failure.engine);
+          await saveEngineHealth(afterLoadFailure(engineHealth(), failure.engine));
+          await saveJob({ ...running, state: 'pending', attempts: Math.max(0, running.attempts - 1) });
           await releaseEngine();
         } else {
           // Includes transient load failures (model still downloading while
@@ -345,6 +358,10 @@ async function getEngine(id: EngineId): Promise<TranscriptionEngine> {
     id === 'whisper-large-v3-turbo' || id === 'whisper-base'
       ? await createWhisperRnEngine(id)
       : await createExecutorchEngine(id === 'whisper-small' ? 'small' : 'base');
+  // It loads after all: whatever was held against it is forgotten.
+  const health = engineHealth();
+  const cleared = afterLoadSuccess(health, id);
+  if (cleared !== health) await saveEngineHealth(cleared);
   return engine;
 }
 
@@ -357,7 +374,8 @@ function pickEngine(durationSeconds: number): { id: EngineId; language: string }
   const appLanguage = getAppLanguage();
   const pro = isProNow();
   const turboReady = modelManager.status('whisper-large-v3-turbo') === 'ready';
-  const failed = [...settings.failedEngines];
+  const unusable = new Set([...settings.failedEngines, ...sessionFailed]);
+  const failed = [...unusable];
   // Turbo is a large download the user starts themselves: skip it until installed.
   if (!turboReady) failed.push('whisper-large-v3-turbo');
 
@@ -371,9 +389,9 @@ function pickEngine(durationSeconds: number): { id: EngineId; language: string }
   // Long recordings need an engine that reads the file in windows.
   if (!handlesLongAudio(id) && durationSeconds > EXECUTORCH_MAX_SECONDS) {
     const longForm: EngineId[] = pro && turboReady ? ['whisper-large-v3-turbo', 'whisper-base'] : ['whisper-base'];
-    id = longForm.find((candidate) => !settings.failedEngines.includes(candidate)) ?? null;
+    id = longForm.find((candidate) => !unusable.has(candidate)) ?? null;
   }
-  if (!id || settings.failedEngines.includes(id)) return null;
+  if (!id || unusable.has(id)) return null;
   return { id, language: engineLanguage(id, settings.transcriptionLanguage, appLanguage) };
 }
 
@@ -411,9 +429,10 @@ async function runEnhance(noteId: string, signal: AbortSignal, job: Job): Promis
 
   const picked = pickEngine(note.duration);
   if (!picked) {
-    // Nothing here can transcribe it; keep whatever text the note has.
-    await notesRepo.updateNote(noteId, { enhancement: 'none', enhancementProgress: 0 });
-    return;
+    // Every model that could transcribe it has failed to load. The note
+    // keeps whatever text it has, and says so: failing here marks it failed,
+    // which the user can see and retry ("Transcribe again" starts afresh).
+    throw new Error('No speech model on this phone could be loaded for this recording');
   }
 
   // Cancelled before getting here: don't resurrect the banner.
