@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective date:** November 15, 2026
+**Effective date:** November 26, 2026
 
 WhisprNotes is made by Mohamed Hamed, an independent developer ("I", "me"). This policy explains what happens to your information when you use the WhisprNotes app.
 
@@ -43,7 +43,13 @@ Feedback is optional and never collected by the app. If you want to tell me some
 
 ## Microphone
 
-The app uses the microphone only while you are recording. Audio is turned into text on your phone and saved as a recording you can play back or delete.
+The app uses the microphone only while you are recording. Audio is turned into text on your phone and saved as a recording you can play back or delete. A recording keeps going if you lock the phone or switch to another app, until you pause or stop it. On Android a notification is shown for as long as it runs.
+
+## Notifications
+
+On Android, WhisprNotes can show three notifications: one while it is recording, one while it is transcribing or summarizing a note, and one when a note is ready. They are created on your phone. They are not sent to me or to anyone else, and no push-notification service is involved. The notifications about a note show its title, which may be visible on your lock screen depending on your phone's settings.
+
+The notification permission is optional. Without it the app works the same; you just won't see these notifications. You can turn each kind off in your phone's notification settings.
 
 ## Backups
 

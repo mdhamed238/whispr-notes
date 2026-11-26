@@ -14,6 +14,7 @@ Private voice notes and meeting summaries, transcribed **on your phone**, in 37 
 - **Transcripts in 37 languages**, free on every phone: Whisper Base (multilingual, whisper.cpp) re-transcribes the saved audio after you stop. Pick the language from the chip on the Record screen.
 - **Live preview in every language** as you speak: English streams word by word (Whisper Base EN, ExecuTorch); the other languages run the multilingual Base model over a sliding window (`services/livePreview.ts`). Every step costs a full pass of the model, so the text trails the speaker by a few seconds, more on slower phones; a phone that needs over 10 seconds for a pass turns the preview off for that recording and says so (for the rest of the session once it has happened twice). Stop, Pause and Resume never wait for it: after Stop it finishes its last words in the background.
 - **Pause and resume** a recording. Paused time is not recorded or counted, and the preview picks up where it left off.
+- **Keeps working when you leave the app.** A recording continues with the screen locked or another app in front (on Android under a notification that can pause and resume it). On Android the transcript, title and summary are then finished in the background, with a notification showing progress and a "Your note is ready" notification at the end. On iOS that work gets about half a minute after you leave and picks up when you come back. Swiping the app away stops the work; it resumes at the next launch.
 - **Pro accuracy**: Whisper **Large-v3 Turbo** (whisper.cpp) on flagship phones, Whisper Small on mid-range. Word-level timings: tap any word to replay it. 99 languages with Large-v3, which also detects the spoken language itself.
 - **AI summaries and titles**, on-device (Qwen3 1.7B / 0.6B via ExecuTorch): overview, key points, action items, decisions, written in the language spoken. Long meetings are summarized in parts and merged. Pro adds five styles (meeting, lecture, interview, memo, brief), custom instructions and a choice of summary language.
 - **Ask this note** (Pro): ask a question about a note; the relevant parts of its transcript are picked and the answer is written on the phone.
@@ -61,10 +62,16 @@ services/
   import/                    parsers (md, txt, enex), zip budget, importer, audio-file import, incoming-URI guard
   insights/stats.ts          on-device statistics
   billing/                   RevenueCat purchases, plans, free quota
+  background/                keeps work alive off screen: keeper (holds the processing service up,
+                             announces finished notes), status (pure: what the notification says),
+                             lifecycle (on screen or not, recorded for the next launch), start (launch
+                             order), recordingNotice (Android recording notification), notificationPermission
   livePreview.ts, liveWhisper.ts, liveTranscription.ts   live preview while recording
   recordingControls.ts       record / pause / resume / stop state machine
   settings*.ts, haptics.ts, wavEncoder.ts, waveform*.ts, timelineStore.ts, text.ts
 components/                  UI kit (Toast, ActionSheet, SwipeableRow, …), charts, brand
+modules/whispr-background/   Local native module (autolinked): Android foreground service, wake lock,
+                             headless task and local notifications; iOS background task
 content/legal/               Privacy, Terms, What's stored (Markdown; `yarn legal` embeds them)
 website/                     Marketing + legal site (`yarn website`)
 ```
@@ -77,14 +84,17 @@ Key decisions:
 - **Lists never load transcripts.** The notes list and Insights read snippets and a stored word count (`notesRepo.listNoteItems`), so their cost doesn't grow with meeting length. Full notes are read only to open, export or back up one.
 - **Progress lives in memory.** Transcription progress used to be written to the note row every second, re-running every list query. It is now a small in-memory store (`services/ai/progressStore.ts`); the database hears about state changes only.
 - **Background work is a persistent queue** (`services/ai/enhanceQueue.ts`). It resumes after the app is killed, waits while recording, and runs one heavy model at a time. A job that took the app down once is retried with the most conservative decoding.
+- **A background kill is not a crash.** Whether the app is on screen is written to SQLite, synchronously, on every change (`services/background/lifecycle.ts`). At launch, a job left running by a process that ended in the background is retried with its attempt handed back, so it keeps word timings and is never given up on for that. On iOS a job that fails while the app is off screen (GPU work is refused there) waits for the app to come back instead of failing.
+- **The app is held alive off screen by a local native module, not a library** (`modules/whispr-background`). `expo-notifications` would bring Firebase Messaging into the Android build, which the privacy promise rules out. The module owns one foreground service (`mediaProcessing` on Android 15+, `dataSync` before), a wake lock (a foreground service alone does not keep the CPU awake with the screen off), a headless task (React Native stops JavaScript timers when the activity is paused unless one is running) and two local notifications. `services/background/keeper.ts` starts the service as soon as there is work, because Android refuses to start one from the background. Android caps this kind of service at six hours a day; past that the queue simply waits for the app to be opened.
+- **Recording in the background on Android needs the recording notification.** Showing it is what starts the audio library's `microphone` foreground service (`services/background/recordingNotice.ts`); without it Android silences the microphone of an app that is not visible.
 - **Non-Latin scripts are transcribed safely.** Word-level timings come from one-token whisper.cpp segments, which can split a multi-byte character. Languages written without spaces use whisper's phrase segments instead, and any token-level result containing a broken character is redone at phrase level.
 - **The summary model is told the language by name** and asked to keep English section headings; the parser also recognizes the headings and "none" placeholders in every interface language, because small models translate them anyway. Chunk sizes follow the script, since tokens per character vary several-fold.
 - **Transcription imports come from `react-native-executorch/legacy`**: the 0.10 root API has no word timestamps.
-- **Native modules are pinned** (executorch, audio-api, worklets, whisper.rn, purchases). After any native dependency change, rebuild the dev client. This release adds one: `expo-localization`.
+- **Native modules are pinned** (executorch, audio-api, worklets, whisper.rn, purchases). After any native dependency change, rebuild the dev client. This release adds one: `expo-localization`. Background work adds the local module `modules/whispr-background`: a build made before it still runs (every call turns into a no-op) but gets no help off screen.
 
 ## Privacy and feedback
 
-The app makes two kinds of network request: model downloads (Hugging Face) and purchases (RevenueCat, the stores). There is no analytics, crash-reporting or launch-counting SDK. `react-native-executorch` would report each model download to its maker's analytics endpoint; `services/ai/quietResourceFetcher.ts` stops that, and a test runs the library's real download path to prove it (re-check it after upgrading the library). Nothing that reports should be added without changing the Privacy Policy, "What's stored", the store privacy answers (`docs/store/listing.md`) and the iOS privacy manifest in `app.json` first.
+The app makes two kinds of network request: model downloads (Hugging Face) and purchases (RevenueCat, the stores). There is no analytics, crash-reporting or launch-counting SDK. Notifications are local: `modules/whispr-background` builds them on the phone and there is no push service. `react-native-executorch` would report each model download to its maker's analytics endpoint; `services/ai/quietResourceFetcher.ts` stops that, and a test runs the library's real download path to prove it (re-check it after upgrading the library). Nothing that reports should be added without changing the Privacy Policy, "What's stored", the store privacy answers (`docs/store/listing.md`) and the iOS privacy manifest in `app.json` first.
 
 Feedback is collected outside the app: **Settings → Send feedback** opens `website/` → `/feedback` in the browser. The form has no backend. It submits to a `mailto:` address, so it opens the visitor's own mail app with the message filled in, and they send it themselves. The site's Content-Security-Policy (`website/vercel.json`) allows no scripts and only that `mailto:` form target.
 

@@ -106,7 +106,19 @@ Notes:
 - **Encrypted in transit:** Yes.
 - **Users can request deletion:** Yes (contact email; on-device data deletable in app).
 - **Audio:** Not collected (processed on device only).
-- Foreground service declaration: microphone (recording while the screen is off / app in background) and media playback.
+- Foreground service declarations (Play Console → App content → Foreground service permissions; each type
+  needs a description and a short screen recording):
+  - **Microphone** and **Media playback** (the audio library's service): recording continues with the
+    screen off or the app in the background. Started when the user taps Record; an ongoing notification
+    with a pause/resume button is shown until the take stops.
+  - **Media processing** (Android 15+) and **Data sync** (Android 10–14, where media processing does not
+    exist): on-device transcription and summarizing of the user's own recording. Started by the user
+    saving a recording, importing an audio file or tapping Summarize; an ongoing notification shows the
+    note and its progress; cancelling the transcription in the note stops it. The work can't be deferred
+    or run in short pieces: an interrupted transcription starts over. Nothing is uploaded or downloaded
+    by this service, apart from an AI model that is still missing.
+- Other permissions added with background work: `POST_NOTIFICATIONS` (optional; local notifications
+  only, no push) and `WAKE_LOCK` (keeps the CPU running while a note is processed with the screen off).
 
 ## Screenshots (6.9" iPhone and Android phone)
 
@@ -125,4 +137,6 @@ Localize the screenshots for the largest markets (the record screen's language c
 
 - The app downloads on-device AI models from huggingface.co on first use; no account is required.
 - Microphone is used only while recording; background audio mode keeps a recording running when the screen locks.
+- After the user leaves the app, a `UIApplication` background task gives a transcription about 30 seconds
+  to finish; anything longer resumes when the app is reopened. No background mode beyond `audio` is declared.
 - To test Pro, use the sandbox purchase flow.
