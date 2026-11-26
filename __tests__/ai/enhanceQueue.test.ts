@@ -191,7 +191,7 @@ test('a queued job is transcribed, summarized and leaves nothing behind', async 
   const { queue } = loadQueue();
   await queue.enqueue('1', 'enhance');
   await flush();
-  expect(mockLog).toEqual(['load whisper-base-en', 'transcribe whisper-base-en', 'summarize 1', 'release whisper-base-en']);
+  expect(mockLog).toEqual(['load whisper-base-en', 'transcribe whisper-base-en', 'release whisper-base-en', 'summarize 1']);
   expect(note()).toMatchObject({ transcription: 'Final text', enhancement: 'done' });
   expect(mockJobs).toEqual([]);
 });
@@ -263,6 +263,52 @@ test('an edit made while transcribing keeps the edit and still gets its summary 
   expect(note()).toMatchObject({ transcription: 'My own words', enhancement: 'done' });
   expect(mockSummarize).toHaveBeenCalledWith('1');
   expect(mockJobs).toEqual([]);
+});
+
+describe('one heavy model at a time', () => {
+  test('the speech model has left before the summary job starts', async () => {
+    const { queue } = loadQueue();
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog.indexOf('release whisper-base-en')).toBeLessThan(mockLog.indexOf('summarize 1'));
+    expect(mockEngines[0].release).toHaveBeenCalledTimes(1);
+  });
+
+  test('two notes in a row are transcribed by the same loaded model, which leaves before their summaries', async () => {
+    const { queue } = loadQueue();
+    await queue.enqueue('1', 'enhance');
+    await queue.enqueue('2', 'enhance');
+    await flush();
+    expect(mockLog).toEqual([
+      'load whisper-base-en',
+      'transcribe whisper-base-en',
+      'transcribe whisper-base-en',
+      'release whisper-base-en',
+      'summarize 1',
+      'summarize 2',
+    ]);
+  });
+
+  test('other models are asked to make room, and have, before a speech model loads', async () => {
+    const { queue } = loadQueue();
+    queue.onBeforeEngineLoad(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      mockLog.push('room made');
+    });
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(mockLog.slice(0, 2)).toEqual(['room made', 'load whisper-base-en']);
+  });
+
+  test('a model that cannot make room does not stop the transcription', async () => {
+    const { queue } = loadQueue();
+    queue.onBeforeEngineLoad(async () => {
+      throw new Error('stuck');
+    });
+    await queue.enqueue('1', 'enhance');
+    await flush();
+    expect(note().enhancement).toBe('done');
+  });
 });
 
 describe('on iOS, off screen', () => {

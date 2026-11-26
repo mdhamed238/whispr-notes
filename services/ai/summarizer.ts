@@ -16,7 +16,7 @@ import { summaryAllowance } from '../billing/quota';
 import { peekSettings, updateSettings } from '../settings';
 import { type QaTurn, buildAskMessages } from './ask';
 import { detectTier } from './device';
-import { registerJobRunner } from './enhanceQueue';
+import { onBeforeEngineLoad, registerJobRunner } from './enhanceQueue';
 import { resolveSummaryLanguage } from './language';
 import {
   type SummaryOptions,
@@ -130,6 +130,10 @@ function unload() {
   }
   llm = null;
 }
+
+// A speech model is about to load: this one leaves first (it otherwise
+// lingers for a minute), but only once any generation in flight is done.
+onBeforeEngineLoad(() => withLlm(async () => unload()));
 
 function scheduleUnload() {
   if (idleTimer) clearTimeout(idleTimer);

@@ -55,6 +55,16 @@ export function registerJobRunner(kind: JobKind, runner: Runner): void {
   runners[kind] = runner;
 }
 
+// Only one heavy model should be in memory at a time. The queue lets go of
+// its speech model before a summary job; whoever else holds a large model
+// (the summarizer) registers here to let go of it before a speech model loads.
+const beforeEngineLoad: (() => Promise<void>)[] = [];
+
+/** `release` is awaited before a speech model is loaded. It should resolve once its own model is out of memory. */
+export function onBeforeEngineLoad(release: () => Promise<void>): void {
+  beforeEngineLoad.push(release);
+}
+
 let started = false;
 let busy = false;
 let recordingActive = false;
@@ -243,6 +253,8 @@ async function pump(): Promise<void> {
       const controller = new AbortController();
       current = { job: running, controller };
       await publish();
+      // A summary loads its own large model: the speech model leaves first.
+      if (job.kind !== 'enhance') await releaseEngine();
 
       let failure: unknown = null;
       let failed = false;
@@ -325,6 +337,10 @@ async function getEngine(id: EngineId): Promise<TranscriptionEngine> {
   // The live preview keeps its model for a moment after a recording; free it
   // first so two speech models are never loaded together.
   await releaseLiveWhisperNow();
+  for (const release of beforeEngineLoad) {
+    // Best effort: a model that can't be let go of must not cost the transcript.
+    await release().catch((error) => console.warn('Could not make room for the speech model:', error));
+  }
   engine =
     id === 'whisper-large-v3-turbo' || id === 'whisper-base'
       ? await createWhisperRnEngine(id)
