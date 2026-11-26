@@ -85,6 +85,7 @@ const ko: Translations = {
   'record.discardBody': "오디오와 받아쓰기가 삭제됩니다.",
   'record.discard': "녹음 버리기",
   'note.untitledDated': "노트 — {{date}}",
+  'note.recoveredDated': "복구된 녹음 — {{date}}",
   'background.recording': "녹음 중…",
   'background.noteReady': "노트가 준비되었습니다",
   'background.channelProcessing': "받아쓰기 및 요약",

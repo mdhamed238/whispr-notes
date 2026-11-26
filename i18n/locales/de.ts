@@ -85,6 +85,7 @@ const de: Translations = {
   'record.discardBody': "Audio und Transkript werden gelöscht.",
   'record.discard': "Aufnahme verwerfen",
   'note.untitledDated': "Notiz — {{date}}",
+  'note.recoveredDated': "Wiederhergestellte Aufnahme — {{date}}",
   'background.recording': "Aufnahme läuft …",
   'background.noteReady': "Deine Notiz ist fertig",
   'background.channelProcessing': "Transkription und Zusammenfassungen",

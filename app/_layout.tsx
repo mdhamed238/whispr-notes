@@ -18,14 +18,15 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { ActionSheetProvider } from '@/components/ui/ActionSheet';
 import { ToastProvider } from '@/components/ui/Toast';
 import Colors from '@/constants/Colors';
-import { applyLanguagePreference, syncLayoutDirection } from '@/i18n';
+import { applyLanguagePreference, formatDateTime, syncLayoutDirection, t } from '@/i18n';
+import * as enhanceQueue from '@/services/ai/enhanceQueue';
 import { excludeModelsFromBackup } from '@/services/ai/modelManager';
 import { prefetchSpeechModel } from '@/services/ai/modelPrefetch';
 import { withoutDownloadReports } from '@/services/ai/quietResourceFetcher';
 import '@/services/ai/summarizer';
 import { startBackgroundWork } from '@/services/background/start';
 import { initPurchases } from '@/services/billing/purchases';
-import { sweepOrphanFiles } from '@/services/db/notesRepo';
+import { recoverUnsavedRecordings } from '@/services/db/notesRepo';
 import { clearExports } from '@/services/export/exporter';
 import { getSettings, peekSettings, subscribeSettings } from '@/services/settings';
 
@@ -45,16 +46,26 @@ export const unstable_settings = {
 // Prevent the splash screen from auto-hiding before asset loading is complete.
 SplashScreen.preventAutoHideAsync();
 
+/** The title a recovered recording carries until its AI title is written. */
+const recoveredTitle = (recordedAt: Date) =>
+  t('note.recoveredDated', {
+    date: formatDateTime(recordedAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+  });
+
 /** Work the first screen doesn't depend on; runs once it has been drawn. */
 function runAfterLaunch(): void {
   InteractionManager.runAfterInteractions(() => {
     // Resume AI work a previous session left unfinished, and keep the app
-    // alive while it runs (services/background).
-    startBackgroundWork();
+    // alive while it runs (services/background). Then bring back any
+    // recording that session never got to save, and transcribe it.
+    void startBackgroundWork()
+      .then(() => recoverUnsavedRecordings(Date.now(), recoveredTitle))
+      .then(async (noteIds) => {
+        for (const noteId of noteIds) await enhanceQueue.enqueue(noteId, 'enhance');
+      })
+      .catch((error) => console.warn('Recovering unsaved recordings failed:', error));
     // Export files are only needed until shared; don't let them pile up.
     clearExports();
-    // Files a killed app left behind (e.g. during a delete's undo window).
-    void sweepOrphanFiles(Date.now()).catch((e) => console.warn('Orphan sweep failed:', e));
     // Refresh the Pro entitlement in the background (works offline from cache).
     void initPurchases();
     void excludeModelsFromBackup();

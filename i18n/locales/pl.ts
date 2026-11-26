@@ -87,6 +87,7 @@ const pl: Translations = {
   'record.discardBody': "Dźwięk i transkrypcja zostaną usunięte.",
   'record.discard': "Odrzuć nagranie",
   'note.untitledDated': "Notatka — {{date}}",
+  'note.recoveredDated': "Odzyskane nagranie — {{date}}",
   'background.recording': "Nagrywanie…",
   'background.noteReady': "Twoja notatka jest gotowa",
   'background.channelProcessing': "Transkrypcja i podsumowania",

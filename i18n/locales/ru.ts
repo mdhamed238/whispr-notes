@@ -87,6 +87,7 @@ const ru: Translations = {
   'record.discardBody': "Аудио и расшифровка будут удалены.",
   'record.discard': "Удалить запись",
   'note.untitledDated': "Заметка — {{date}}",
+  'note.recoveredDated': "Восстановленная запись — {{date}}",
   'background.recording': "Идёт запись…",
   'background.noteReady': "Заметка готова",
   'background.channelProcessing': "Расшифровка и резюме",

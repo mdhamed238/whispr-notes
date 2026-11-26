@@ -85,6 +85,7 @@ const zh: Translations = {
   'record.discardBody': "音频和转写文本都将被删除。",
   'record.discard': "放弃录音",
   'note.untitledDated': "笔记 — {{date}}",
+  'note.recoveredDated': "已恢复的录音 — {{date}}",
   'background.recording': "正在录音…",
   'background.noteReady': "笔记已就绪",
   'background.channelProcessing': "转写与摘要",

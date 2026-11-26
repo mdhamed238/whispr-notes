@@ -85,6 +85,7 @@ const tr: Translations = {
   'record.discardBody': "Ses ve döküm silinecek.",
   'record.discard': "Kaydı sil",
   'note.untitledDated': "Not — {{date}}",
+  'note.recoveredDated': "Kurtarılan kayıt — {{date}}",
   'background.recording': "Kaydediliyor…",
   'background.noteReady': "Notunuz hazır",
   'background.channelProcessing': "Döküm ve özetler",

@@ -89,6 +89,7 @@ const ar: Translations = {
   'record.discardBody': "سيُحذف الصوت والنص المفرَّغ.",
   'record.discard': "تجاهل التسجيل",
   'note.untitledDated': "ملاحظة — {{date}}",
+  'note.recoveredDated': "تسجيل مُستعاد — {{date}}",
   'background.recording': "جارٍ التسجيل…",
   'background.noteReady': "ملاحظتك جاهزة",
   'background.channelProcessing': "التفريغ والملخصات",

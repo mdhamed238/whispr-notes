@@ -85,6 +85,7 @@ const id: Translations = {
   'record.discardBody': "Audio dan transkrip akan dihapus.",
   'record.discard': "Buang rekaman",
   'note.untitledDated': "Catatan — {{date}}",
+  'note.recoveredDated': "Rekaman dipulihkan — {{date}}",
   'background.recording': "Merekam…",
   'background.noteReady': "Catatan Anda sudah siap",
   'background.channelProcessing': "Transkripsi dan ringkasan",

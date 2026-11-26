@@ -87,6 +87,7 @@ const uk: Translations = {
   'record.discardBody': "Аудіо й розшифровку буде видалено.",
   'record.discard': "Видалити запис",
   'note.untitledDated': "Нотатка — {{date}}",
+  'note.recoveredDated': "Відновлений запис — {{date}}",
   'background.recording': "Триває запис…",
   'background.noteReady': "Нотатка готова",
   'background.channelProcessing': "Розшифровка та підсумки",

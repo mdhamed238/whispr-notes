@@ -85,6 +85,7 @@ const ja: Translations = {
   'record.discardBody': "音声と文字起こしが削除されます。",
   'record.discard': "録音を破棄",
   'note.untitledDated': "ノート — {{date}}",
+  'note.recoveredDated': "復元した録音 — {{date}}",
   'background.recording': "録音中…",
   'background.noteReady': "ノートの準備ができました",
   'background.channelProcessing': "文字起こしと要約",

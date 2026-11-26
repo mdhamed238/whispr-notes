@@ -85,6 +85,7 @@ const hi: Translations = {
   'record.discardBody': "ऑडियो और ट्रांसक्रिप्ट हटा दी जाएँगी।",
   'record.discard': "रिकॉर्डिंग हटाएँ",
   'note.untitledDated': "नोट — {{date}}",
+  'note.recoveredDated': "रिकवर की गई रिकॉर्डिंग — {{date}}",
   'background.recording': "रिकॉर्ड हो रहा है…",
   'background.noteReady': "आपका नोट तैयार है",
   'background.channelProcessing': "ट्रांसक्रिप्शन और सारांश",

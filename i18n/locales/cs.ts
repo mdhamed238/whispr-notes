@@ -86,6 +86,7 @@ const cs: Translations = {
   'record.discardBody': "Zvuk i přepis budou smazány.",
   'record.discard': "Zahodit nahrávku",
   'note.untitledDated': "Poznámka — {{date}}",
+  'note.recoveredDated': "Obnovená nahrávka — {{date}}",
   'background.recording': "Nahrává se…",
   'background.noteReady': "Poznámka je hotová",
   'background.channelProcessing': "Přepis a shrnutí",

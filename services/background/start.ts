@@ -19,12 +19,15 @@ import { isAppActive, readLastAppState, startLifecycle } from './lifecycle';
 import { ensureNotificationPermission } from './notificationPermission';
 import { summaryStamp } from './status';
 
-let started = false;
+let started: Promise<void> | null = null;
 
-/** Call once at launch. */
-export function startBackgroundWork(): void {
-  if (started) return;
-  started = true;
+/** Call once at launch. Resolves once the queue has recovered its jobs and is running. */
+export function startBackgroundWork(): Promise<void> {
+  started ??= start();
+  return started;
+}
+
+async function start(): Promise<void> {
 
   const keeper = createKeeper({
     native: background,
@@ -55,15 +58,13 @@ export function startBackgroundWork(): void {
   });
   background.addWorkStoppedListener(() => keeper.workStopped());
 
-  void (async () => {
-    const last = await readLastAppState().catch((error) => {
-      console.warn('Could not read where the app was last:', error);
-      return null;
-    });
-    startLifecycle((active) => {
-      enhanceQueue.setAppActive(active);
-      if (active) void keeper.appBecameActive();
-    });
-    await enhanceQueue.start({ diedInBackground: last === 'background' });
-  })();
+  const last = await readLastAppState().catch((error) => {
+    console.warn('Could not read where the app was last:', error);
+    return null;
+  });
+  startLifecycle((active) => {
+    enhanceQueue.setAppActive(active);
+    if (active) void keeper.appBecameActive();
+  });
+  await enhanceQueue.start({ diedInBackground: last === 'background' });
 }

@@ -85,6 +85,7 @@ const it: Translations = {
   'record.discardBody': "L'audio e la trascrizione verranno eliminati.",
   'record.discard': "Elimina registrazione",
   'note.untitledDated': "Nota — {{date}}",
+  'note.recoveredDated': "Registrazione recuperata — {{date}}",
   'background.recording': "Registrazione in corso…",
   'background.noteReady': "La tua nota è pronta",
   'background.channelProcessing': "Trascrizione e riepiloghi",

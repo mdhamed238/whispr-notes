@@ -85,6 +85,7 @@ const sv: Translations = {
   'record.discardBody': "Ljudet och transkriptionen raderas.",
   'record.discard': "Kasta inspelningen",
   'note.untitledDated': "Anteckning — {{date}}",
+  'note.recoveredDated': "Återställd inspelning — {{date}}",
   'background.recording': "Spelar in …",
   'background.noteReady': "Din anteckning är klar",
   'background.channelProcessing': "Transkription och sammanfattningar",

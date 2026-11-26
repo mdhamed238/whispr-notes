@@ -19,7 +19,8 @@ import { countWords } from '../text';
 import { deleteTimeline } from '../timelineStore';
 import { getDb } from './database';
 import { restoredEnhancement } from '../ai/jobState';
-import { orphanedFiles } from './orphans';
+import { repairWavHeader } from '../wavEncoder';
+import * as recovery from './recovery';
 import {
   LIST_COLUMNS,
   NOTE_COLUMNS,
@@ -255,7 +256,13 @@ export async function deleteNote(id: string): Promise<Note | null> {
   const note = await getNote(id);
   if (!note) return null;
   const db = await getDb();
-  await db.runAsync('DELETE FROM notes WHERE id = ?', id);
+  const recording = purgeKey(note.audioUri);
+  // In one transaction: a recording with no note and no mark is taken for a
+  // take that was never saved, and recovered at the next launch.
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    if (recording) await txn.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', recording, new Date().toISOString());
+    await txn.runAsync('DELETE FROM notes WHERE id = ?', id);
+  });
   emit(id);
   return note;
 }
@@ -264,7 +271,26 @@ export async function restoreNote(note: Note): Promise<void> {
   // Its background job ran (or was dropped) while it was deleted.
   const enhancement = restoredEnhancement(note.enhancement);
   await insert({ ...note, enhancement, enhancementProgress: enhancement === note.enhancement ? note.enhancementProgress : 0 }, 'INSERT OR REPLACE');
+  await forgetPurging([purgeKey(note.audioUri)]);
   emit(note.id);
+}
+
+/**
+ * The `meta` key that marks a recording as left behind by a deleted note
+ * (see orphans.ts). Set when the note is deleted; cleared when the delete is
+ * undone, when the file is purged, or at launch once the file is gone.
+ */
+const PURGE_PREFIX = 'purge:';
+function purgeKey(audioUri: string | null): string | null {
+  const name = audioUri?.split('/').pop();
+  return name ? `${PURGE_PREFIX}${name}` : null;
+}
+
+async function forgetPurging(keys: (string | null)[]): Promise<void> {
+  const db = await getDb();
+  for (const key of keys) {
+    if (key) await db.runAsync('DELETE FROM meta WHERE key = ?', key);
+  }
 }
 
 /** Deletes a note's files. Safe if they're already gone. */
@@ -283,6 +309,9 @@ export function purgeNoteFiles(note: Pick<Note, 'id' | 'audioUri'>): void {
     } catch (error) {
       console.warn('Failed to delete audio file:', error);
     }
+    // The file is gone, so is the need for its mark. (If this write is lost,
+    // the next launch forgets a mark whose file no longer exists.)
+    void forgetPurging([purgeKey(note.audioUri)]).catch(() => undefined);
   }
 }
 
@@ -316,7 +345,7 @@ export async function deleteAllData(): Promise<void> {
   // On the main connection (not withExclusiveTransactionAsync, which opens
   // another one where this pragma wouldn't apply).
   await db.execAsync('PRAGMA secure_delete = ON;');
-  await db.execAsync('BEGIN IMMEDIATE; DELETE FROM notes; DELETE FROM jobs; COMMIT;');
+  await db.execAsync(`BEGIN IMMEDIATE; DELETE FROM notes; DELETE FROM jobs; DELETE FROM meta WHERE key LIKE '${PURGE_PREFIX}%'; COMMIT;`);
   // FTS5 keeps old index segments after DELETE; rebuild drops them.
   await db.execAsync("INSERT INTO notes_fts(notes_fts) VALUES('rebuild');");
   // VACUUM rewrites the file without freed pages; the checkpoint after it
@@ -341,30 +370,50 @@ export async function deleteAllData(): Promise<void> {
 export { getDb };
 
 /**
- * Deletes recordings, timelines and waveform caches that no note references,
- * e.g. when the app was killed during a delete's undo window. Run at launch;
- * recordings started after `launchedAt` are never touched.
+ * Run at launch. Recordings that were never saved (the app died while
+ * recording, or between Stop and Save) come back as notes; what deleted
+ * notes left behind is removed, with the timelines and waveform caches of
+ * notes that no longer exist. Recordings started after `launchedAt` are
+ * never touched. Returns the ids of the recovered notes, for the caller to
+ * queue their transcription.
  */
-export async function sweepOrphanFiles(launchedAt: number): Promise<void> {
+export async function recoverUnsavedRecordings(launchedAt: number, titleFor: (recordedAt: Date) => string): Promise<string[]> {
   await ready();
   const db = await getDb();
-  const notes = await db.getAllAsync<{ id: string; audioUri: string | null }>('SELECT id, audio_uri AS audioUri FROM notes');
-  const names = (dir: Directory) => (dir.exists ? dir.list().filter((e) => e instanceof File).map((e) => e.name) : []);
   const audioDir = new Directory(Paths.document, 'audio');
   const timelineDir = new Directory(Paths.document, 'timelines');
-  const orphans = orphanedFiles({ audio: names(audioDir), timelines: names(timelineDir) }, notes, launchedAt);
-  for (const name of orphans.audio) {
+  const files = (dir: Directory) => (dir.exists ? dir.list().filter((entry): entry is File => entry instanceof File) : []);
+  const remove = (dir: Directory, name: string) => {
     try {
-      new File(audioDir, name).delete();
+      new File(dir, name).delete();
     } catch (error) {
-      console.warn('Failed to delete orphaned recording:', error);
+      console.warn(`Failed to delete the orphaned file ${name}:`, error);
     }
-  }
-  for (const name of orphans.timelines) {
-    try {
-      new File(timelineDir, name).delete();
-    } catch (error) {
-      console.warn('Failed to delete orphaned timeline:', error);
-    }
-  }
+  };
+
+  return recovery.recoverUnsavedRecordings(
+    {
+      listAudio: () => files(audioDir).map((file) => ({ name: file.name, size: file.size ?? 0 })),
+      listTimelines: () => files(timelineDir).map((file) => file.name),
+      notes: () => db.getAllAsync<{ id: string; audioUri: string | null }>('SELECT id, audio_uri AS audioUri FROM notes'),
+      purging: async () =>
+        (await db.getAllAsync<{ key: string }>(`SELECT key FROM meta WHERE key LIKE '${PURGE_PREFIX}%'`)).map((row) =>
+          row.key.slice(PURGE_PREFIX.length)
+        ),
+      forgetPurging: (names) => forgetPurging(names.map((name) => `${PURGE_PREFIX}${name}`)),
+      removeAudio: (name) => remove(audioDir, name),
+      removeTimeline: (name) => remove(timelineDir, name),
+      repair: (name) => {
+        const file = new File(audioDir, name);
+        const repaired = repairWavHeader(file.uri, RECORDING_SAMPLE_RATE);
+        return repaired ? { uri: file.uri, durationSeconds: repaired.durationSeconds } : null;
+      },
+      createNote,
+    },
+    launchedAt,
+    titleFor
+  );
 }
+
+/** What the recorder writes (constants/config AUDIO_CONFIG): the only rate a recording file here can have. */
+const RECORDING_SAMPLE_RATE = 16000;

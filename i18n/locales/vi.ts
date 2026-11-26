@@ -85,6 +85,7 @@ const vi: Translations = {
   'record.discardBody': "Âm thanh và bản chép lời sẽ bị xóa.",
   'record.discard': "Bỏ bản ghi âm",
   'note.untitledDated': "Ghi chú — {{date}}",
+  'note.recoveredDated': "Bản ghi đã khôi phục — {{date}}",
   'background.recording': "Đang ghi âm…",
   'background.noteReady': "Ghi chú của bạn đã sẵn sàng",
   'background.channelProcessing': "Chép lời và tóm tắt",

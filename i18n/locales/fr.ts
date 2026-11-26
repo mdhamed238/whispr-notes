@@ -85,6 +85,7 @@ const fr: Translations = {
   'record.discardBody': "L'audio et la transcription seront supprimés.",
   'record.discard': "Supprimer l'enregistrement",
   'note.untitledDated': "Note — {{date}}",
+  'note.recoveredDated': "Enregistrement récupéré — {{date}}",
   'background.recording': "Enregistrement en cours…",
   'background.noteReady': "Votre note est prête",
   'background.channelProcessing': "Transcription et résumés",

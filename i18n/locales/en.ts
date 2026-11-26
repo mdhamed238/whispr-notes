@@ -101,6 +101,7 @@ const en = {
   'record.discardBody': 'The audio and transcript will be deleted.',
   'record.discard': 'Discard recording',
   'note.untitledDated': 'Note — {{date}}',
+  'note.recoveredDated': 'Recovered recording — {{date}}',
 
   // Background work (notifications)
   'background.recording': 'Recording…',

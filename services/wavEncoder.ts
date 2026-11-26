@@ -24,8 +24,9 @@
 
 import { Directory, File, Paths, type FileHandle } from 'expo-file-system';
 
+import { WAV_HEADER_BYTES, recoverablePcmBytes } from './wavRecovery';
+
 const AUDIO_DIR_NAME = 'audio';
-const WAV_HEADER_BYTES = 44;
 const BYTES_PER_SAMPLE = 2; // 16-bit
 const CHANNEL_COUNT = 1; // mono — we only ever read getChannelData(0)
 
@@ -203,4 +204,26 @@ export class WavFileWriter {
 
 export function computeDurationSeconds(sampleCount: number, sampleRate: number): number {
   return sampleRate > 0 ? sampleCount / sampleRate : 0;
+}
+
+/**
+ * Makes a recording the app died on playable again: its header still says
+ * "no audio" (the length is only filled in when a take stops), though every
+ * sample written before the end is on disk. The header is rewritten for the
+ * audio the file really holds. A file that stopped properly comes out the
+ * same. Null when there is less than a second to keep.
+ */
+export function repairWavHeader(uri: string, sampleRate: number): { durationSeconds: number } | null {
+  const file = new File(uri);
+  if (!file.exists) return null;
+  const pcmBytes = recoverablePcmBytes(file.size ?? 0, sampleRate);
+  if (pcmBytes === 0) return null;
+  const handle = file.open();
+  try {
+    handle.offset = 0;
+    handle.writeBytes(buildWavHeader(pcmBytes, sampleRate));
+  } finally {
+    handle.close();
+  }
+  return { durationSeconds: computeDurationSeconds(pcmBytes / BYTES_PER_SAMPLE, sampleRate) };
 }

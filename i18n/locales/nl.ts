@@ -85,6 +85,7 @@ const nl: Translations = {
   'record.discardBody': "De audio en het transcript worden verwijderd.",
   'record.discard': "Opname weggooien",
   'note.untitledDated': "Notitie — {{date}}",
+  'note.recoveredDated': "Herstelde opname — {{date}}",
   'background.recording': "Opname loopt…",
   'background.noteReady': "Je notitie is klaar",
   'background.channelProcessing': "Transcriptie en samenvattingen",
