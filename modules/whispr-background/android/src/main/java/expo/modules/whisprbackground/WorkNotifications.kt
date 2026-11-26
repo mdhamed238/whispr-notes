@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlin.math.roundToInt
 
 /** What the ongoing notification shows while work is running. */
 internal data class WorkContent(
@@ -55,7 +56,8 @@ internal object WorkNotifications {
     if (progress == null) {
       builder.setProgress(0, 0, true)
     } else {
-      builder.setProgress(100, (progress.coerceIn(0.0, 1.0) * 100).toInt(), false)
+      // Rounded like the percent in the text beside it.
+      builder.setProgress(100, (progress.coerceIn(0.0, 1.0) * 100).roundToInt(), false)
     }
     return builder.build()
   }
